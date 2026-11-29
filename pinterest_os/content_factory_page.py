@@ -7,7 +7,7 @@ import sqlite3
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QInputDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
@@ -120,14 +120,14 @@ class ContentFactoryPage(QWidget):
         self.mix = []
         for title, count in zip(('Educational', 'Lead-gen', 'Product'), (6, 3, 3)):
             spin = QSpinBox()
-            spin.setRange(0, 12)
+            spin.setRange(0, 60)
             spin.setValue(count)
             mix.addWidget(QLabel(title))
             mix.addWidget(spin)
             self.mix.append(spin)
-        form.addRow('12-slot mix', mix)
+        form.addRow('Кількість пінів (1–60)', mix)
         layout.addLayout(form)
-        layout.addWidget(self.button('Create / reopen 12-slot campaign', self.create_campaign))
+        layout.addWidget(self.button('Створити / відкрити кампанію', self.create_campaign))
         actions = QHBoxLayout()
         self.feed_button = self.button('Refresh ITHutir RSS (read only)', self.refresh_feed)
         actions.addWidget(self.feed_button)
@@ -164,6 +164,11 @@ class ContentFactoryPage(QWidget):
         self.keywords = table(('Phrase', 'Origin', 'Observed', 'Status', 'Volume', 'Competition', 'Evidence URL', 'Scale / period'))
         layout.addWidget(self.keywords)
         layout.addWidget(self.button('Record keyword evidence', self.add_keyword))
+        layout.addWidget(self.button('ЗАПРОПОНУВАТИ КЛЮЧОВІ СЛОВА (гіпотези)',self.suggest_keywords))
+        layout.addWidget(self.button('PINTEREST TRENDS — США (API)',self.fetch_trends))
+        layout.addWidget(self.button('ВІДКРИТИ PINTEREST TRENDS',self.open_trends))
+        note=QLabel('Гіпотези не є виміряним попитом. Trends API повертає топ зростання, а не абсолютний обсяг пошуку.')
+        note.setWordWrap(True);layout.addWidget(note)
         layout.addStretch()
 
     def build_copy(self):
@@ -176,6 +181,8 @@ class ContentFactoryPage(QWidget):
         row.addWidget(self.button('Copy optional AI prompt', self.copy_prompt))
         row.addWidget(self.button('Paste AI draft JSON', self.import_ai))
         layout.addLayout(row)
+        layout.addWidget(self.button('СТВОРИТИ SEO-ЧЕРНЕТКУ З ДЖЕРЕЛА (без API)',self.generate_template))
+        layout.addWidget(self.button('ГЕНЕРУВАТИ AI SEO (OpenAI API, опціонально)',self.generate_ai))
         form = QFormLayout()
         self.copy_title = QLineEdit()
         self.copy_description = QPlainTextEdit()
@@ -187,6 +194,7 @@ class ContentFactoryPage(QWidget):
         form.addRow('Description (500 max)', self.copy_description)
         form.addRow('Alt text (500 max)', self.alt)
         form.addRow('Affiliate disclosure', self.disclosure)
+        self.disclosure_label=form.labelForField(self.disclosure)
         layout.addLayout(form)
         layout.addWidget(self.button('Preview exported image for alt-text review', self.preview_image))
         self.preview = QLabel('No image reviewed')
@@ -216,6 +224,7 @@ class ContentFactoryPage(QWidget):
         self.checklist.setReadOnly(True)
         layout.addWidget(self.checklist)
         layout.addWidget(self.button('Run editorial checks', self.run_checks))
+        layout.addWidget(self.button('ПІДТВЕРДИТИ ЗОВНІШНЄ ПОСИЛАННЯ', self.review_external))
         self.reviewer_note = QLineEdit()
         self.reviewer_note.setPlaceholderText('Reviewer name / initials and review note (required for approval)')
         layout.addWidget(self.reviewer_note)
@@ -245,6 +254,10 @@ class ContentFactoryPage(QWidget):
         self.metrics = QPlainTextEdit()
         self.metrics.setReadOnly(True)
         layout.addWidget(self.metrics)
+        layout.addWidget(QLabel('Pinterest API — фактичні показники пов’язаних пінів; всі збережені дати, тільки повні READY.'))
+        self.api_metrics=table(('PIN ID','Title','Link','Impressions','Saves','Outbound clicks','CTR %','READY / received','Dates'))
+        layout.addWidget(self.api_metrics)
+        layout.addWidget(self.button('ОНОВИТИ ЗВІТ ІЗ ЛОКАЛЬНОЇ АНАЛІТИКИ',self.reload_slots))
 
     def set_storage(self, storage):
         self.factory = ContentFactory(storage)
@@ -298,6 +311,13 @@ class ContentFactoryPage(QWidget):
             lines.append(currency + ': ' + ' · '.join(f"{key.replace('_', ' ')}: {show(value)}" for key, value in values.items()))
         lines.append(metrics['attribution'])
         self.metrics.setPlainText('\n'.join(lines))
+        from .pin_identity import get
+        panel=getattr(getattr(self.window(),"analytics_page",None),"api_panel",None)
+        account=panel.account.text().strip().lower() if panel else "ithutir"
+        api=self.factory.api_campaign_metrics(self.campaign.currentData(),account)
+        fill_table(self.api_metrics,[(get(self.factory.storage,r["pin_id"]),r["title"],r["link"],r["impressions"],r["saves"],r["clicks"],
+                    f'{100*r["clicks"]/r["impressions"]:.2f}' if r["impressions"] and r["clicks"] is not None else None,
+                    f'{r["ready"]}/{r["received"]}',f'{r["start"]} — {r["end"]}' if r["start"] else None) for r in api])
         self.load_slot()
 
     def slot_id(self):
@@ -333,6 +353,10 @@ class ContentFactoryPage(QWidget):
         self.copy_description.setPlainText(copy.get('description', ''))
         self.alt.setPlainText(copy.get('alt_text', ''))
         self.disclosure.setText(copy.get('disclosure', ''))
+        source=self.factory.source(slot['source_id']) if slot.get('source_id') else {}
+        affiliate=source.get('source_type')=='AFFILIATE'
+        self.disclosure.setVisible(affiliate)
+        self.disclosure_label.setVisible(affiliate)
         evidence = self.factory.rows('SELECT * FROM keyword_evidence WHERE source_id=? ORDER BY id DESC', (slot.get('source_id'),))
         fill_table(self.keywords, [(e['phrase'], e['evidence_source'], e['observed_at'], e['verification_status'],
                                    e['search_volume'], e['competition'], e['evidence_url'], e['metric_definition']) for e in evidence])
@@ -381,6 +405,77 @@ class ContentFactoryPage(QWidget):
             self.factory.add_source(kind.currentText(), url.text(), title.text(), topic=topic.text(), summary=summary.toPlainText(),
                                     board_id=board.currentData(), product_id=product.currentData())
             self.reload()
+
+    def suggest_keywords(self):
+        source_id=self.factory.slot(self.slot_id())['source_id']
+        count=self.factory.propose_keywords(source_id)
+        self.load_slot()
+        self.notice.setText(f"Додано {count} гіпотез. Обсяг пошуку та конкуренція невідомі.")
+
+    def open_trends(self):
+        from PyQt6.QtGui import QDesktopServices
+        from PyQt6.QtCore import QUrl
+        QDesktopServices.openUrl(QUrl("https://trends.pinterest.com/"))
+
+    def run_intelligence(self,fn,done):
+        if self.worker and self.worker.isRunning():raise ValueError("Інша операція вже триває.")
+        from .busy_operation import Task
+        task=Task(fn,self);self.worker=task
+        self.notice.setText("⌛ Обробка запиту…")
+        task.success.connect(lambda result:self.action(lambda:done(result)))
+        task.failure.connect(self.notice.setText)
+        def finish():
+            if self.worker is task:self.worker=None
+            task.deleteLater()
+        task.finished.connect(finish)
+        task.start()
+
+    def fetch_trends(self):
+        from . import pinterest_credentials as credentials,pinterest_import as api,factory_intelligence as intelligence
+        factory=self.factory
+        sid=factory.slot(self.slot_id())['source_id']
+        source=factory.source(sid)
+        panel=getattr(getattr(self.window(),"analytics_page",None),"api_panel",None)
+        if panel is None:raise ValueError("Відкрийте Фабрику в головній програмі.")
+        record=credentials.load(panel.account.text(),panel.app_id.text())
+        if not record:raise ValueError("Налаштуйте Pinterest API або відкрийте Trends вручну.")
+        token=credentials.ensure_current(record)
+        def done(items):
+            if self.factory is not factory:return
+            count=factory.save_trends(sid,items)
+            self.load_slot()
+            self.notice.setText(f"Pinterest Trends US: знайдено {len(items)} тематичних збігів; додано {count}. Не абсолютний обсяг.")
+        self.run_intelligence(lambda:intelligence.trends(source,token,api.api_get),done)
+
+    def generate_template(self):
+        from .factory_intelligence import template
+        slot=self.factory.slot(self.slot_id())
+        draft=template(self.factory.source(slot['source_id']),slot['content_type'])
+        self.copy_title.setText(draft['title'])
+        self.copy_description.setPlainText(draft['description'])
+        self.alt.clear();self.image_reviewed.setChecked(False)
+        self.disclosure.setText(draft['disclosure'])
+        self.notice.setText("Чернетка з фактичного тексту джерела. Перевірте англійську, зображення та збережіть.")
+
+    def generate_ai(self):
+        from .factory_intelligence import openai_draft
+        factory=self.factory;sid=self.slot_id()
+        prompt=factory.seo_prompt(sid)
+        model,ok=QInputDialog.getText(self,"OpenAI API","Назва доступної моделі (з вашого API акаунта):")
+        if not ok:return
+        key,ok=QInputDialog.getText(self,"OpenAI API","API key (не зберігається):",QLineEdit.EchoMode.Password)
+        if not ok:return
+        if QMessageBox.question(self,"Платний API","Надіслати текст джерела й ключові слова в OpenAI для одного платного запиту? Ключ не зберігається. Результат — лише чернетка.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        def done(draft):
+            if self.factory is not factory or self.selected_slot.currentData()!=sid or factory.seo_prompt(sid)!=prompt:
+                self.notice.setText("Контекст змінився. Чернетку не застосовано.");return
+            if QMessageBox.question(self,"AI SEO","Заповнити поля поточної чернетки відповіддю AI? Збереження і затвердження окремо.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            self.copy_title.setText(draft['title'])
+            self.copy_description.setPlainText(draft['description'])
+            self.alt.clear();self.image_reviewed.setChecked(False)
+            self.disclosure.setText(draft['disclosure'])
+            self.notice.setText("AI-чернетка готова до ручної перевірки. Alt text заповніть після перегляду PNG.")
+        self.run_intelligence(lambda:openai_draft(prompt,key,model.strip()),done)
 
     def add_keyword(self):
         source_id = self.factory.slot(self.slot_id())['source_id']
@@ -466,6 +561,18 @@ class ContentFactoryPage(QWidget):
     def navigate(self, name):
         if self.open_page_callback:
             self.open_page_callback(name)
+
+    def review_external(self):
+        sid=self.slot_id()
+        source=self.factory.source(self.factory.slot(sid)['source_id'])
+        from .content_plan import owned
+        if owned(source['canonical_url']):
+            self.notice.setText("Власне HTTPS-посилання: UTM буде додано автоматично.")
+            return
+        if QMessageBox.question(self,"Зовнішнє посилання","Я перевірив(ла) цільове посилання, правила партнера та умови розміщення. Підтвердити?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+            self.factory.set_external_review(sid,True)
+            self.reload_slots()
+            self.run_checks()
 
     def run_checks(self):
         problems, _ = self.factory.checks(self.slot_id())

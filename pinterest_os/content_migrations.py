@@ -33,7 +33,7 @@ CREATE TABLE content_campaigns (
 );
 CREATE TABLE campaign_slots (
  id INTEGER PRIMARY KEY, campaign_id INTEGER NOT NULL REFERENCES content_campaigns(id) ON DELETE CASCADE,
- slot_index INTEGER NOT NULL CHECK(slot_index BETWEEN 1 AND 12),
+ slot_index INTEGER NOT NULL CHECK(slot_index BETWEEN 1 AND 60),
  source_id INTEGER REFERENCES content_sources(id) ON DELETE SET NULL,
  pin_id INTEGER UNIQUE REFERENCES pins(id) ON DELETE SET NULL,
  board_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
@@ -98,7 +98,7 @@ def needs_migration(conn: sqlite3.Connection) -> bool:
 
 def backup_before_migration(conn: sqlite3.Connection, path: Path) -> Path | None:
     """Snapshot an existing workspace before *any* startup schema changes."""
-    if not needs_migration(conn) or not conn.execute(
+    if not (needs_migration(conn) or needs_slot_upgrade(conn)) or not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
         return None
     from .workspace import backup_database
@@ -119,8 +119,34 @@ def migrate(conn: sqlite3.Connection) -> None:
                 if statement.strip():
                     conn.execute(statement)
             conn.execute("INSERT INTO content_schema_migrations VALUES (?,datetime('now'))", (VERSION,))
+        conn.execute("CREATE TABLE IF NOT EXISTS factory_external_review (slot_id INTEGER PRIMARY KEY REFERENCES campaign_slots(id) ON DELETE CASCADE,url TEXT NOT NULL,reviewed INTEGER NOT NULL CHECK(reviewed IN (0,1)))")
         conn.execute('RELEASE content_factory_migration')
     except Exception:
         conn.execute('ROLLBACK TO content_factory_migration')
         conn.execute('RELEASE content_factory_migration')
         raise
+
+def needs_slot_upgrade(conn):
+    row=conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='campaign_slots'").fetchone()
+    return bool(row and "BETWEEN 1 AND 12" in row[0])
+
+def upgrade_slot_limit(conn):
+    """Rebuild only the slots table, retaining IDs and dependent review/copy rows."""
+    if not needs_slot_upgrade(conn):return
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0]:
+        raise ValueError("Slot migration requires a controlled startup transaction.")
+    old=conn.execute("SELECT sql FROM sqlite_master WHERE name='campaign_slots'").fetchone()[0]
+    import re
+    ddl=re.sub(r'^CREATE TABLE\s+"?campaign_slots"?\s*\(', "CREATE TABLE campaign_slots_v2 (",old,count=1,flags=re.I).replace("BETWEEN 1 AND 12","BETWEEN 1 AND 60")
+    if "campaign_slots_v2" not in ddl:raise ValueError("Unknown campaign schema.")
+    indexes=[r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='campaign_slots' AND sql IS NOT NULL")]
+    triggers=[r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='campaign_slots' AND sql IS NOT NULL")]
+    before=conn.execute("SELECT * FROM campaign_slots ORDER BY id").fetchall()
+    conn.execute(ddl)
+    conn.execute("INSERT INTO campaign_slots_v2 SELECT * FROM campaign_slots")
+    if conn.execute("SELECT * FROM campaign_slots_v2 ORDER BY id").fetchall()!=before:raise ValueError("Campaign copy failed.")
+    conn.execute("DROP TABLE campaign_slots")
+    conn.execute("ALTER TABLE campaign_slots_v2 RENAME TO campaign_slots")
+    for sql in indexes+triggers:conn.execute(sql)
+    if conn.execute("PRAGMA foreign_key_check").fetchall():raise ValueError("Campaign migration foreign-key check failed.")
+    conn.execute("INSERT OR IGNORE INTO content_schema_migrations VALUES(2,datetime('now'))")

@@ -30,7 +30,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 def api_get(token, endpoint, query=None):
-    if endpoint not in ('user_account','boards','pins'):
+    if endpoint not in ('user_account','boards','pins','user_account/analytics') and not re.fullmatch(r'pins/[0-9]{1,30}/analytics',endpoint) and endpoint!='trends/keywords/US/top/growing':
         raise ValueError('Unsupported read endpoint')
     if not token or any(c.isspace() for c in token):
         raise ValueError('Введіть чинний access token.')
@@ -41,7 +41,10 @@ def api_get(token, endpoint, query=None):
         with build_opener(NoRedirect()).open(req,timeout=15) as response:
             data=response.read(MAX_BYTES+1)
     except HTTPError as exc:
-        raise ValueError(f'Pinterest API: HTTP {exc.code}. Перевірте дозволи або ліміти.') from None
+        detail={401:"Access Token не прийнято. Перевірте чинність токена; збереження в Keyring не гарантує авторизацію.",
+                403:"Недостатньо прав або доступу до ресурсу.",
+                429:"Ліміт запитів. Повторіть пізніше."}.get(exc.code,"Перевірте доступ і стан API.")
+        raise ValueError(f"Pinterest API: HTTP {exc.code}. {detail}") from None
     except (URLError,TimeoutError,OSError):
         raise ValueError('Pinterest API недоступний. Перевірте з’єднання.') from None
     if len(data)>MAX_BYTES: raise ValueError('Відповідь API завелика.')
@@ -157,35 +160,38 @@ def prepare(storage,snapshot,expected):
         by_board[rid]=dict(id=rid,name=name,description=_text(b.get('description')))
     existing=storage.all('pins')
     titles={_text(x['title']).casefold() for x in existing}
-    known={r[0] for r in storage.conn.execute('SELECT remote_id FROM pinterest_remote_pins')}
+    known=dict(storage.conn.execute('SELECT remote_id,account FROM pinterest_remote_pins'))
     ledger=set()
     for (url,) in storage.conn.execute("SELECT evidence_ref FROM rss_publication_ledger WHERE evidence_ref IS NOT NULL"):
         match=re.search(r'/pin/([0-9]+)/?',url)
         if match: ledger.add(match.group(1))
-    new=[]; skipped=0; conflicts=[]
+    new=[]; skipped=0; same_titles=[]
     for pin in pins:
         rid=_id(pin.get('id'))
         if rid in seen: raise ValueError('Повторний Pinterest Pin ID у джерелі.')
         seen.add(rid)
-        if rid in known or rid in ledger: skipped+=1; continue
+        if rid in known:
+            if known[rid]!=account: raise ValueError('Pinterest ID уже прив’язаний до іншого акаунта.')
+            skipped+=1; continue
+        if rid in ledger: skipped+=1; continue
         bid=_id(pin.get('board_id'))
         if bid not in by_board: raise ValueError('Невідома дошка піна.')
         title=_text(pin.get('title')) or 'Pinterest Pin '+rid
-        # Existing local records may have no remote ID: never silently merge them.
+        # Title equality is informational only. Never merge an unmapped local draft.
         if title.casefold() in titles:
-            conflicts.append(title); continue
+            same_titles.append(dict(id=rid,title=title))
         titles.add(title.casefold())
         new.append(dict(id=rid,board_id=bid,title=title,description=_text(pin.get('description')),
             link=_text(pin.get('link')),created_at=_text(pin.get('created_at')),
             media_type=_text(pin.get('media_type')),media_url=_text(pin.get('media_url'))))
-    return dict(account=account,source=source,boards=list(by_board.values()),pins=new,skipped=skipped,conflicts=conflicts)
+    return dict(account=account,source=source,boards=list(by_board.values()),pins=new,skipped=skipped,conflicts=[],same_titles=same_titles)
 
 def apply(storage,snapshot,expected):
     """Append only. PUBLISHED means API-observed or expressly user-attested, not local creation."""
-    plan=prepare(storage,snapshot,expected)
     conn=storage.conn
     with conn:
         conn.execute('BEGIN IMMEDIATE')
+        plan=prepare(storage,snapshot,expected)
         mapping={}
         for board in plan['boards']:
             row=conn.execute('SELECT board_id,account FROM pinterest_remote_boards WHERE remote_id=?',(board['id'],)).fetchone()

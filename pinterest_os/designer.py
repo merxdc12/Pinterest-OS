@@ -134,7 +134,7 @@ class PinDesigner(QWidget):
         form.addRow(self.plan_button)
         self.export_pin_id = QLineEdit()
         self.export_pin_id.setReadOnly(True)
-        form.addRow("PIN ID (image + Sheets)", self.export_pin_id)
+        form.addRow("ЄДИНИЙ PIN ID", self.export_pin_id)
         self.pin_title = QLineEdit()
         self.pin_title.setPlaceholderText("SEO title for Pinterest")
         form.addRow("Pin title / Заголовок", self.pin_title)
@@ -468,12 +468,8 @@ class PinDesigner(QWidget):
                 QMessageBox.warning(self, "Помилка створення продукту", str(exc))
 
     def get_export_pin_id(self, pin_id):
-        if not self.storage or pin_id is None:
-            return ""
-        rows = export_pin_rows_with_ids(self.storage)
-        pins = self.storage.all("pins")
-        return next((str(row["pin_id"]) for pin, row in zip(pins, rows)
-                     if pin["id"] == pin_id), "")
+        from .pin_identity import get
+        return get(self.storage,pin_id) if self.storage and pin_id is not None else ""
 
     def save_destination_url(self):
         """Validate and save the full metadata as one logical operation."""
@@ -514,7 +510,7 @@ class PinDesigner(QWidget):
             self._resume_settings.sync()
 
     def restore_last_pin(self):
-        if not self._resume_key or not self.storage:
+        if not self._resume_key or not self.storage or getattr(self.storage,"closed",False):
             return
         pin_id = self._resume_settings.value(self._resume_key, None)
         if pin_id is None:
@@ -609,6 +605,10 @@ class PinDesigner(QWidget):
         painter.end()
         return image
 
+    def pin_display_title(self,row):
+        from .pin_identity import display
+        return display(self.storage,row["id"],row["title"])
+
     def reload_pins(self):
         old = self.pin.currentData()
         if self._blank_draft and old is None:
@@ -617,7 +617,7 @@ class PinDesigner(QWidget):
                 self.pin.clear()
                 if self.storage:
                     for row in self.storage.all("pins"):
-                        self.pin.addItem(f"#{row['id']} {row['title']}", row["id"])
+                        self.pin.addItem(self.pin_display_title(row), row["id"])
                 self.pin.setCurrentIndex(-1)
             finally:
                 self.pin.blockSignals(blocked)
@@ -625,7 +625,7 @@ class PinDesigner(QWidget):
         self.pin.clear()
         if self.storage:
             for row in self.storage.all("pins"):
-                self.pin.addItem(f"#{row['id']} {row['title']}", row["id"])
+                self.pin.addItem(self.pin_display_title(row), row["id"])
         found = self.pin.findData(old)
         if found >= 0:
             self.pin.setCurrentIndex(found)
@@ -1070,24 +1070,20 @@ class PinDesigner(QWidget):
     @staticmethod
     def pin_image_filename(title, export_id):
         """Human-readable title plus the exact immutable export PIN ID."""
-        normalized = unicodedata.normalize("NFKD", title.strip())
-        slug = re.sub(r"[^\w-]+", "-", normalized, flags=re.UNICODE)
-        slug = re.sub(r"-+", "-", slug).strip("-_")[:80].strip("-_")
-        return f"{slug or 'pin'}-{export_id}.png"
+        from .pin_assets import filename
+        return filename(title,export_id,"png")
 
     def pin_directory(self):
-        """Dedicated image library alongside the existing Pinterest OS project."""
-        directory = Path(__file__).resolve().parents[2] / "PINTEREST_PIN"
-        directory.mkdir(parents=True, exist_ok=True)
-        return directory
+        from .pin_assets import original_directory
+        return original_directory(self.storage)
 
     def open_pin_directory(self):
         try:
-            directory = self.pin_directory()
-            subprocess.Popen(["xdg-open", str(directory)],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "Каталог PINTEREST_PIN", str(exc))
+            from .pin_assets import ensure_root
+            directory=ensure_root(self.storage)
+            subprocess.Popen(["xdg-open",str(directory)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,"Каталог PINTEREST_PIN",str(exc))
 
     def save_pin_image(self, pin_id):
         """Keep one up-to-date PNG for each saved local pin."""

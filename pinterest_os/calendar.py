@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 STATUS = ("PLANNED", "READY", "PUBLISHED", "CANCELLED")
-STATUS_UK = {"PLANNED":"Заплановано", "READY":"Готово", "PUBLISHED":"Опубліковано", "CANCELLED":"Скасовано"}
+STATUS_UK = {"PLANNED":"Заплановано", "READY":"Готово", "PUBLISHED":"Опубліковано", "CANCELLED":"Скасовано", "DRAFT":"Чернетка", "IN_REVIEW":"На перевірці"}
 VIEW_UK = {"Month":"Місяць","Week":"Тиждень","Day":"День","List":"Список"}
 KIND_UK = {"PIN":"Пін","CAROUSEL":"Карусель"}
 
@@ -70,12 +70,29 @@ class ScheduleDialog(QDialog):
         form = QFormLayout()
         layout.addLayout(form)
         self.pin = QComboBox()
-        records = storage.all("pins") if self.kind == 'PIN' else storage.list_carousels()
-        for row in records:
-            if self.kind == 'CAROUSEL' or row['status'] != 'PUBLISHED':
-                self.pin.addItem(row['title'],row['id'])
+        self.pin_filter=QComboBox()
+        self.editor_pin_id=None
+        self.created_version_id=None
+        self.version_button=QPushButton("СТВОРИТИ НОВУ ВЕРСІЮ ПІНА")
+        self.version_button.clicked.connect(self.create_version)
+        self.editor_button=QPushButton("ВІДКРИТИ ПІН У РЕДАКТОРІ")
+        self.editor_button.clicked.connect(self.open_selected_editor)
+        self.pin_notice=QLabel()
+        self.pin_notice.setWordWrap(True)
         form.addRow("Тип контенту", QLabel("Пін" if self.kind=='PIN' else "Карусель"))
+        if self.kind=='PIN':
+            form.addRow("Фільтр бібліотеки",self.pin_filter)
         form.addRow("Вибрати з бібліотеки", self.pin)
+        if self.kind=='PIN':
+            form.addRow(self.version_button)
+            form.addRow(self.editor_button)
+            form.addRow(self.pin_notice)
+        self.pin_filter.setVisible(self.kind=='PIN')
+        self.version_button.setVisible(self.kind=='PIN')
+        self.editor_button.setVisible(self.kind=='PIN')
+        self.pin_notice.setVisible(self.kind=='PIN')
+        self.refill_filter()
+        self.refill_pins(content_id)
         self.board = QComboBox()
         self.board.addItem("— Вибрати дошку —",None)
         for board in storage.all('boards'):
@@ -109,6 +126,9 @@ class ScheduleDialog(QDialog):
         form.addRow(self.external)
         form.addRow(self.affiliate)
         form.addRow("Розкриття партнерства (Disclosure)",self.disclosure)
+        self.disclosure_label=form.labelForField(self.disclosure)
+        self.affiliate.toggled.connect(self.update_disclosure)
+        self.update_disclosure()
         self.state=QComboBox()
         for status in ("PLANNED","READY"):
             self.state.addItem(status_caption(status),status)
@@ -118,6 +138,7 @@ class ScheduleDialog(QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
         self.pin.currentIndexChanged.connect(self.load_source)
+        self.pin_filter.currentIndexChanged.connect(lambda _index:self.refill_pins())
         self.url.textChanged.connect(self.update_url)
         self.load_source()
         if content_id is not None:
@@ -125,6 +146,7 @@ class ScheduleDialog(QDialog):
         if entry:
             self.pin.setCurrentIndex(self.pin.findData(entry['pin_id'] if self.kind=='PIN' else entry['carousel_id']))
             self.pin.setEnabled(False)
+            self.pin_filter.setEnabled(False)
             self.board.setCurrentIndex(max(0,self.board.findData(entry['board_id'])))
             self.url.setText(entry['original_url'])
             self.description.setPlainText(entry['description'])
@@ -137,11 +159,76 @@ class ScheduleDialog(QDialog):
             self.disclosure.setText(entry['disclosure'] or '')
             self.state.setCurrentIndex(max(0,self.state.findData(entry['status'])))
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("ДОДАТИ В КОНТЕНТ-ПЛАН" if not entry else "ЗБЕРЕГТИ ЗМІНИ")
+        self.save_button=buttons.button(QDialogButtonBox.StandardButton.Save)
+        self.save_button.setText("ДОДАТИ В КОНТЕНТ-ПЛАН" if not entry else "ЗБЕРЕГТИ ЗМІНИ")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Скасувати")
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.update_pin_actions()
+
+    def refill_filter(self):
+        records=self.storage.all("pins")
+        old=self.pin_filter.currentData() or "ALL"
+        self.pin_filter.blockSignals(True)
+        self.pin_filter.clear()
+        for title,key in (("Усі піни","ALL"),("Готові","READY"),("Чернетки","DRAFT"),("На перевірці","IN_REVIEW"),("Опубліковані","PUBLISHED")):
+            count=len(records) if key=="ALL" else sum(r["status"]==key for r in records)
+            self.pin_filter.addItem(f"{title} ({count})",key)
+        self.pin_filter.setCurrentIndex(max(0,self.pin_filter.findData(old)))
+        self.pin_filter.blockSignals(False)
+
+    def refill_pins(self,preferred=None):
+        old=preferred if preferred is not None else self.pin.currentData()
+        records=self.storage.all("pins") if self.kind=="PIN" else self.storage.list_carousels()
+        key=self.pin_filter.currentData() or "ALL"
+        self.pin.blockSignals(True)
+        self.pin.clear()
+        if self.kind=="PIN":records=sorted(records,key=lambda r:({"READY":0,"DRAFT":1,"IN_REVIEW":2,"PUBLISHED":3}.get(r["status"],4),r["id"]))
+        for row in records:
+            if self.kind=="CAROUSEL":self.pin.addItem(row["title"],row["id"])
+            elif key=="ALL" or row["status"]==key:
+                from .pin_identity import display
+                self.pin.addItem(f"[{status_caption(row['status'])}] {display(self.storage,row['id'],row['title'])}",row["id"])
+        index=self.pin.findData(old)
+        self.pin.setCurrentIndex(index if index>=0 else (0 if self.pin.count() else -1))
+        self.pin.blockSignals(False)
+        if hasattr(self,"board"):self.load_source()
+
+    def update_disclosure(self,*_):
+        visible=self.affiliate.isChecked()
+        self.disclosure.setVisible(visible)
+        if self.disclosure_label:self.disclosure_label.setVisible(visible)
+
+    def update_pin_actions(self):
+        if self.kind!="PIN":return
+        pin=self.storage.get("pins",self.pin.currentData()) if self.pin.currentData() is not None else None
+        published=bool(pin and pin["status"]=="PUBLISHED")
+        self.version_button.setVisible(published and not self.entry)
+        self.editor_button.setVisible(bool(pin and not published and not self.entry))
+        self.pin_notice.setText("Цей пін уже опублікований. Створіть незалежну чернетку нової версії." if published else ("Виберіть пін. Для готовності потрібне нове експортоване PNG." if not pin or pin["status"]!="READY" else "Пін готовий до планування; статус публікації перевіряється окремо."))
+        if hasattr(self,"save_button"):self.save_button.setEnabled(bool(pin and not published))
+
+    def create_version(self):
+        pid=self.pin.currentData()
+        if self.entry or pid is None:return
+        if QMessageBox.question(self,"Нова версія піна","Створити окрему чернетку? Оригінал, історія та Pinterest ID залишаться незмінними. Чернетка залишиться в бібліотеці навіть після скасування форми. Потрібно підготувати нове PNG.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        try:self.created_version_id=self.storage.create_pin_version(pid)
+        except (ValueError,OSError) as exc:QMessageBox.warning(self,"Контент-план",str(exc));return
+        self.refill_filter()
+        self.pin_filter.setCurrentIndex(self.pin_filter.findData("ALL"))
+        self.refill_pins(self.created_version_id)
+        self.state.setCurrentIndex(self.state.findData("PLANNED"))
+        self.affiliate.setChecked(False);self.disclosure.clear();self.external.setChecked(False)
+        self.pin_notice.setText(f"Створено чернетку #{self.created_version_id}. Відкрийте редактор, змініть дизайн та експортуйте нове PNG або додайте як заплановано.")
+
+    def open_selected_editor(self):
+        if self.entry or self.kind!="PIN":return
+        pid=self.pin.currentData()
+        pin=self.storage.get("pins",pid) if pid is not None else None
+        if not pin or pin["status"]=="PUBLISHED":return
+        self.editor_pin_id=pid
+        self.reject()
 
     def update_url(self,*_):
         local=plan.owned(self.url.text().strip())
@@ -157,13 +244,26 @@ class ScheduleDialog(QDialog):
                 self.board.setCurrentIndex(max(0,self.board.findData(pin['board_id'])))
                 self.url.setText(pin['destination_url'])
                 self.description.setPlainText(pin['description'])
+            else:
+                self.board.setCurrentIndex(0)
+                self.url.clear()
+                self.description.clear()
+            if not self.entry:
+                self.external.setChecked(False)
+                self.affiliate.setChecked(False)
+                self.disclosure.clear()
         self.update_url()
+        self.update_pin_actions()
 
     def save(self):
         content=self.pin.currentData()
         if content is None:
             QMessageBox.warning(self,"Контент-план","Спочатку створіть або виберіть контент.")
             return
+        if self.kind=="PIN":
+            pin=self.storage.get("pins",content)
+            if not pin or pin["status"]=="PUBLISHED":
+                QMessageBox.warning(self,"Контент-план","Виберіть неопублікований пін або створіть нову версію.");return
         when=self.when.dateTime().toString("yyyy-MM-ddTHH:mm")
         entry_id=self.entry['id'] if self.entry else None
         collisions=plan.conflicts(self.storage,when,self.board.currentData(),entry_id)
@@ -179,7 +279,7 @@ class ScheduleDialog(QDialog):
             else:
                 plan.save(self.storage,self.kind,content,when,self.board.currentData(),self.url.text(),
                           self.description.toPlainText(),self.campaign.text(),self.utm.isChecked(),
-                          self.external.isChecked(),self.affiliate.isChecked(),self.disclosure.text(),
+                          self.external.isChecked(),self.affiliate.isChecked(),self.disclosure.text() if self.affiliate.isChecked() else "",
                           self.state.currentData(),entry_id)
         except (ValueError,OSError) as exc:
             QMessageBox.warning(self,"Не вдалося зберегти",qa_caption(str(exc)))
@@ -416,8 +516,15 @@ class CalendarPage(QWidget):
         return True
 
     def add_schedule(self, checked=False, kind="PIN", content_id=None):
-        if ScheduleDialog(self.storage, self.calendar.selectedDate(), parent=self,kind=kind,content_id=content_id).exec():
-            self.refresh()
+        dialog=ScheduleDialog(self.storage,self.calendar.selectedDate(),parent=self,kind=kind,content_id=content_id)
+        accepted=dialog.exec()
+        window=self.window()
+        if dialog.created_version_id is not None and hasattr(window,"tables"):
+            window.refresh("pins")
+            window.pin_google_local_preview()
+        if accepted:self.refresh_after_action()
+        if dialog.editor_pin_id is not None and hasattr(window,"open_factory_designer"):
+            window.open_factory_designer(dialog.editor_pin_id)
 
     def edit_selected(self):
         entry = self.selected_entry()

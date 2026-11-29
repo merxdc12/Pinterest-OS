@@ -27,12 +27,30 @@ def test_import_idempotence_and_local_board_reuse(db):
     assert db.conn.execute('SELECT remote_id,source FROM pinterest_remote_pins').fetchone()==('987654321012345678','API_READ')
     assert not db.conn.execute('SELECT 1 FROM pin_schedule').fetchone()
 
-def test_conflict_is_not_overwritten(db):
+def test_same_title_imports_separately_and_preserves_local_design(db):
     pid=db.create('pins',title='Own pin',description='Local design')
-    plan=importer.apply(db,snapshot(),'ithutir')
-    assert plan['conflicts']==['Own pin']
-    assert db.get('pins',pid)['description']=='Local design'
-    assert len(db.all('pins'))==1
+    old=dict(db.get('pins',pid))
+    data=snapshot()
+    plan=importer.apply(db,data,'ithutir')
+    assert plan['conflicts']==[]
+    assert plan['same_titles']==[{'id':data['pins'][0]['id'],'title':'Own pin'}]
+    assert dict(db.get('pins',pid))==old
+    assert len(db.all('pins'))==2
+    assert db.conn.execute('SELECT pin_id FROM pinterest_remote_pins').fetchone()[0]!=pid
+    assert db.conn.execute('SELECT COUNT(DISTINCT export_id) FROM google_pin_export_ids').fetchone()[0]==2
+    assert importer.apply(db,data,'ithutir')['skipped']==1
+    assert len(db.all('pins'))==2
+
+
+def test_distinct_remote_ids_with_same_title(db):
+    data=snapshot()
+    data['pins'].append(dict(data['pins'][0],id='987654321012345679'))
+    plan=importer.apply(db,data,'ithutir')
+    assert len(plan['pins'])==2 and len(plan['same_titles'])==1
+    assert db.conn.execute('SELECT COUNT(DISTINCT remote_id),COUNT(DISTINCT pin_id) FROM pinterest_remote_pins').fetchone()==(2,2)
+    assert importer.apply(db,data,'ithutir')['skipped']==2
+    assert len(db.all('pins'))==2
+
 
 def test_archive_requires_known_manifest(tmp_path):
     file=tmp_path/'download.zip'

@@ -82,6 +82,7 @@ class MainWindow(QMainWindow):
     def __init__(self, storage: Storage, theme: ThemeManager):
         super().__init__()
         self.storage, self.theme = storage, theme
+        self._closing = False
         self.recent_settings = QSettings('ITHutir', 'PinterestOS')
         self.project_folder = (storage.path.parent if storage.path.name == DB_NAME
                                and (storage.path.parent / MANIFEST).exists() else None)
@@ -231,6 +232,12 @@ class MainWindow(QMainWindow):
                     self.carousel_page = CarouselPage(self.storage)
                     self.carousel_page.plan_requested.connect(lambda cid: self.plan_content("CAROUSEL",cid))
                     tabs.addTab(self.carousel_page, "Carousel Builder")
+                    self.pin_import_tab = QScrollArea()
+                    self.pin_import_tab.setWidgetResizable(True)
+                    import_container = QWidget()
+                    self.pin_import_layout = QVBoxLayout(import_container)
+                    self.pin_import_tab.setWidget(import_container)
+                    tabs.addTab(self.pin_import_tab, "Отримання пінів (Pinterest API)")
                     content.addWidget(tabs, 1)
                 else:
                     self.build_catalog(content, table)
@@ -270,6 +277,8 @@ class MainWindow(QMainWindow):
             content.addStretch()
             self.pages.addWidget(page)
 
+        self.settings_page.pinterest_import.identity_saved.connect(self.analytics_page.set_pinterest_identity)
+        self.pin_tabs.currentChanged.connect(self.pin_import_tab_changed)
         self.apply_ui_standards()
 
         footer, foot = card()
@@ -471,6 +480,16 @@ class MainWindow(QMainWindow):
         return Path(parent) / name
 
     def _switch_project(self, folder: Path) -> bool:
+        if self.settings_page.pinterest_import._busy:
+            self.statusBar().showMessage("Триває отримання або імпорт пінів Pinterest.")
+            return False
+        if self.pin_google_task is not None or getattr(self.settings_page,"google_task",None) is not None:
+            self.statusBar().showMessage("Триває операція Google Sheets.")
+            return False
+        worker = self.analytics_page.api_panel.worker
+        if (worker and worker.isRunning()) or self.analytics_page.api_panel.export_task is not None:
+            self.statusBar().showMessage("Спочатку завершіть синхронізацію аналітики Pinterest.")
+            return False
         # Never discard unsaved canvas work while changing workspaces.
         if not self.pin_designer.confirm_discard():
             return False
@@ -647,43 +666,72 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.addWidget(label("Google Sheets — PIN worksheet", "SectionHeading"))
         layout.addWidget(label(
-            "Configure OAuth and spreadsheet URL in SETTINGS. "
-            "Select a worksheet here to preview, import or append pins."))
+            "Режим редакторського посилання — без Google OAuth. Збережіть URL потрібного PIN-аркуша з gid. Синхронізація додає нові рядки через окремий браузер та перевіряє результат. Якщо потрібно, один раз увійдіть у Google в браузері синхронізації."))
         controls = QHBoxLayout()
         self.pin_google_sheet = QComboBox()
-        controls.addWidget(self.pin_google_sheet, 1)
-        refresh = QPushButton("Load worksheets")
+        self.pin_google_sheet.hide()
+        self.pin_google_link=QLineEdit(self.recent_settings.value("sheets/url","",str))
+        self.pin_google_link.setPlaceholderText("Посилання на аркуш Google Sheets з gid")
+        controls.addWidget(self.pin_google_link,1)
+        refresh = QPushButton("ЗБЕРЕГТИ ПОСИЛАННЯ")
         refresh.clicked.connect(self.pin_google_load)
         controls.addWidget(refresh)
         layout.addLayout(controls)
         actions = QHBoxLayout()
+        self.pin_google_buttons = [refresh]
+        self.pin_google_task = None
         for caption, handler in (
-            ("Preview Google rows", self.pin_google_preview),
-            ("IMPOT", self.pin_google_import),
-            ("EXPORT", self.pin_google_export),
-            ("СИНХРОНІЗУВАТИ", self.pin_google_sync)):
+            ("ПЕРЕГЛЯД GOOGLE", self.pin_google_preview),
+            ("ІМПОРТ", self.pin_google_import),
+            ("ЕКСПОРТ", self.pin_google_export),
+            ("СИНХРОНІЗУВАТИ", self.pin_google_sync),
+            ("ІМПОРТ CSV",self.pin_google_import_csv),
+            ("СИНХРОНІЗУВАТИ З CSV",self.pin_google_sync_csv)):
             button = QPushButton(caption)
             button.clicked.connect(handler)
             actions.addWidget(button)
+            self.pin_google_buttons.append(button)
         open_sheet = QPushButton("ВІДКРИТИ ТАБЛИЦЮ")
         open_sheet.clicked.connect(self.pin_google_open_sheet)
         actions.addWidget(open_sheet)
+        self.pin_google_buttons.append(open_sheet)
+        login=QPushButton("ВХІД У GOOGLE (ВРУЧНУ)")
+        login.clicked.connect(self.pin_google_browser_login)
+        actions.addWidget(login)
+        self.pin_google_buttons.append(login)
+        download=QPushButton("ЗАВАНТАЖИТИ CSV У БРАУЗЕРІ")
+        download.clicked.connect(self.pin_google_download)
+        actions.addWidget(download)
+        self.pin_google_buttons.append(download)
         layout.addLayout(actions)
         self.pin_google_status = label("No worksheet loaded.")
+        self.pin_google_status.setWordWrap(True)
         layout.addWidget(self.pin_google_status)
+        from .busy_operation import BusyIndicator
+        self.pin_google_busy = BusyIndicator()
+        layout.addWidget(self.pin_google_busy)
         self.pin_google_table = QTableWidget()
-        self.pin_google_table.setColumnCount(8)
+        from .pin_thumbnails import ThumbnailLoader,SIZE
+        self.pin_google_table.setColumnCount(9)
         self.pin_google_table.setHorizontalHeaderLabels(
-            [*sheets_exchange.PIN_FIELDS, "tags", "pin_id"])
-        self.pin_google_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers)
-        # Distribute all eight columns across the full available table width.
-        # Recalculate automatically when the window is resized/maximized.
-        self.pin_google_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Stretch)
-        self.pin_google_table.horizontalHeader().setMinimumSectionSize(65)
+            [*sheets_exchange.PIN_FIELDS,"tags","pin_id","Прев'ю"])
+        self.pin_google_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.pin_google_table.setIconSize(SIZE)
+        self.pin_google_table.verticalHeader().setDefaultSectionSize(76)
+        self.pin_google_table.horizontalHeader().setMinimumSectionSize(48)
         self.pin_google_table.setAlternatingRowColors(True)
         self.pin_google_table.setWordWrap(False)
+        self.pin_thumbnails=ThumbnailLoader(self.pin_google_table)
+        asset_actions=QHBoxLayout()
+        self.open_pin_original_button=QPushButton("ВІДКРИТИ ОРИГІНАЛ")
+        self.open_pin_original_button.clicked.connect(self.open_google_pin_original)
+        asset_actions.addWidget(self.open_pin_original_button)
+        self.open_pin_assets_button=QPushButton("ВІДКРИТИ КАТАЛОГ ПІНІВ")
+        self.open_pin_assets_button.clicked.connect(self.open_pin_assets)
+        asset_actions.addWidget(self.open_pin_assets_button)
+        asset_actions.addStretch()
+        layout.addLayout(asset_actions)
+        self.pin_google_table.cellDoubleClicked.connect(self.open_google_thumbnail)
         layout.addWidget(self.pin_google_table, 1)
         tabs.addTab(page, "Google Sheets")
         # Staging is a read-only view of SQLite, not a second unsaved table.
@@ -693,44 +741,109 @@ class MainWindow(QMainWindow):
             if index == tabs.indexOf(page) else None)
         self.pin_google_local_preview()
 
+    def open_pin_assets(self):
+        from .pin_assets import ensure_root
+        from PyQt6.QtGui import QDesktopServices
+        from PyQt6.QtCore import QUrl
+        try:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(ensure_root(self.storage)))):
+                raise ValueError("Не вдалося відкрити каталог.")
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,"Каталог пінів",str(exc))
+
+    def open_original_by_id(self,ident):
+        from .pin_assets import resolve_original
+        from PyQt6.QtGui import QDesktopServices
+        from PyQt6.QtCore import QUrl
+        try:
+            path=resolve_original(self.storage,ident)
+            if not path:raise ValueError("Зображення ще не збережене. Створіть або завантажте його.")
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                raise ValueError("Не вдалося відкрити зображення.")
+        except (OSError,ValueError) as exc:
+            QMessageBox.information(self,"Зображення піна",str(exc))
+
+    def open_google_pin_original(self,checked=False):
+        self.open_google_original_row(self.pin_google_table.currentRow())
+
+    def open_google_thumbnail(self,row,column):
+        header=self.pin_google_table.horizontalHeaderItem(column)
+        if header and header.text()=="Прев'ю":self.open_google_original_row(row)
+
+    def open_google_original_row(self,row):
+        grid=self.pin_google_table
+        cols=[i for i in range(grid.columnCount()) if grid.horizontalHeaderItem(i) and grid.horizontalHeaderItem(i).text()=="pin_id"]
+        item=grid.item(row,cols[0]) if row>=0 and len(cols)==1 else None
+        if not item or not item.text():
+            QMessageBox.information(self,"Зображення піна","Виберіть рядок піна.");return
+        self.open_original_by_id(item.text())
+
     def pin_google_id(self):
-        url = self.recent_settings.value("sheets/url", "", str)
+        url = self.pin_google_link.text().strip()
         if not url:
             raise ValueError("Set spreadsheet URL in SETTINGS first")
         return parse_sheet_url(url)[0]
 
+    def pin_google_url(self):
+        url=self.pin_google_link.text().strip()
+        parse_sheet_url(url)
+        return url
+
     def pin_google_open_sheet(self):
-        """Open configured spreadsheet in the user's default browser."""
+        self.pin_google_browser_login()
+
+    def pin_google_browser_login(self):
+        if self.pin_google_task is not None or self.analytics_page.api_panel.export_task is not None:
+            self.pin_google_status.setText("Триває автоматична операція. Дочекайтеся завершення.");return
+        from .sheets_browser import open_profile
         try:
-            spreadsheet_id = self.pin_google_id()
-            url = f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
-            if self.pin_google_sheet.currentIndex() >= 0:
-                gid = self.pin_google_sheet.currentData()
-                if gid is not None:
-                    url += f"#gid={int(gid)}"
-            if not webbrowser.open(url):
-                raise RuntimeError("Browser did not confirm opening the link")
-            self.pin_google_status.setText("Opening Google Sheets in browser.")
-        except Exception as exc:
-            self.pin_google_status.setText(f"Open sheet failed: {exc}")
+            open_profile(self.pin_google_url())
+            self.pin_google_status.setText("Відкрито ручний браузер Google Sheets. Без таймера: увійдіть, внесіть дані та дочекайтеся збереження. Закрийте вікно самостійно перед синхронізацією.")
+        except Exception as exc:self.pin_google_status.setText(sheets_api.user_error(exc))
+
+    def pin_google_download(self):
+        from .google_sheets_link import public_csv_url
+        try:
+            webbrowser.open(public_csv_url(self.pin_google_url()))
+            self.pin_google_status.setText("Завантажте CSV у браузері. Потім ІМПОРТ CSV або СИНХРОНІЗУВАТИ З CSV.")
+        except Exception as exc:self.pin_google_status.setText(sheets_api.user_error(exc))
+
+    def _pin_google_run(self,message,fn,done):
+        from .busy_operation import Task
+        if self.pin_google_task is not None:return
+        if getattr(self.settings_page,"google_task",None) is not None or self.analytics_page.api_panel.export_task is not None:
+            self.pin_google_status.setText("Інша операція Google ще триває.");return
+        self.pin_google_busy.begin(message)
+        self.pin_google_status.setText(message)
+        for w in [*self.pin_google_buttons,self.pin_google_link]:w.setEnabled(False)
+        task=Task(fn,self);self.pin_google_task=task
+        def finish():
+            self.pin_google_task=None
+            self.pin_google_busy.end()
+            for w in [*self.pin_google_buttons,self.pin_google_link]:w.setEnabled(True)
+            task.deleteLater()
+        # QThread signals arrive queued; finish first so the next phase can start.
+        def success(result):
+            task.wait()
+            finish()
+            try:done(result)
+            except Exception as exc:self.pin_google_status.setText(sheets_api.user_error(exc))
+        def failure(msg):
+            task.wait()
+            finish()
+            self.pin_google_status.setText(msg)
+        task.success.connect(success)
+        task.failure.connect(failure)
+        task.start()
 
     def pin_google_load(self):
         try:
-            tabs = sheets_api.worksheets(self.pin_google_id())
-            self.pin_google_sheet.clear()
-            for gid, title in tabs:
-                self.pin_google_sheet.addItem(title, gid)
-            index = self.pin_google_sheet.findText("PIN")
-            if index >= 0:
-                self.pin_google_sheet.setCurrentIndex(index)
-            self.pin_google_status.setText(f"Loaded {len(tabs)} worksheets")
-        except Exception as exc:
-            self.pin_google_status.setText(f"Google error: {exc}")
-
-    def pin_google_title(self):
-        if self.pin_google_sheet.currentIndex() < 0:
-            raise ValueError("Load worksheets first")
-        return self.pin_google_sheet.currentText()
+            url=self.pin_google_url()
+            self.recent_settings.setValue("sheets/url",url)
+            self.recent_settings.sync()
+            if hasattr(self,"settings_page"):self.settings_page.sheet_url.setText(url)
+            self.pin_google_status.setText("Посилання збережено. OAuth не потрібен для роботи через браузер.")
+        except Exception as exc:self.pin_google_status.setText(sheets_api.user_error(exc))
 
     def pin_google_local_preview(self, saved_pin_id=None):
         """Refresh the Google Sheets staging grid from locally saved pins.
@@ -739,136 +852,108 @@ class MainWindow(QMainWindow):
         """
         headers = [*sheets_exchange.PIN_FIELDS, "tags", "pin_id"]
         rows = sheets_exchange.export_pin_rows_with_ids(self.storage)
-        grid = self.pin_google_table
-        grid.setColumnCount(len(headers))
-        grid.setHorizontalHeaderLabels(headers)
-        grid.setRowCount(len(rows))
-        for i, record in enumerate(rows):
-            for j, key in enumerate(headers):
-                grid.setItem(i, j, QTableWidgetItem(str(record.get(key, ""))))
+        self.pin_google_render(headers,rows)
         self.pin_google_status.setText(
             f"Локально підготовлено {len(rows)} пінів. "
-            "Google Sheets не змінено — для експорту натисніть СИНХРОНІЗУВАТИ.")
+            "Google Sheets не змінено — для автоматичного додавання натисніть СИНХРОНІЗУВАТИ.")
+
+    def pin_google_render(self,headers,rows):
+        """Thumbnail is display-only; keep the eight-column exchange schema intact."""
+        from .pin_thumbnails import sources
+        grid=self.pin_google_table
+        headers=list(headers)
+        valid=headers==[*sheets_exchange.PIN_FIELDS,"tags","pin_id"]
+        labels=headers+["Прев'ю"] if valid else headers
+        grid.clearContents()
+        grid.setColumnCount(len(labels))
+        grid.setHorizontalHeaderLabels(labels)
+        grid.setRowCount(len(rows))
+        header=grid.horizontalHeader()
+        for j,key in enumerate(labels):
+            mode=QHeaderView.ResizeMode.Stretch
+            if key in ("status","pin_id"):mode=QHeaderView.ResizeMode.ResizeToContents
+            elif valid and j==len(headers):mode=QHeaderView.ResizeMode.Fixed
+            header.setSectionResizeMode(j,mode)
+        for i,record in enumerate(rows):
+            for j,key in enumerate(headers):
+                value=str(record.get(key,""))
+                if valid and key=="title" and record.get("pin_id"):
+                    value+= " — "+str(record["pin_id"])
+                item=QTableWidgetItem(value)
+                item.setToolTip(value)
+                if key in ("status","pin_id"):item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                grid.setItem(i,j,item)
+        if valid:
+            grid.setColumnWidth(len(headers),78)
+            from .pin_assets import root
+            titles=dict(self.storage.conn.execute("SELECT e.export_id,p.title FROM google_pin_export_ids e JOIN pins p ON p.id=e.pin_id"))
+            self.pin_thumbnails.populate(rows,sources(self.storage),len(headers),root(self.storage),titles)
+        else:
+            self.pin_thumbnails.cancel()
+
+    def _pin_google_read(self,done):
+        from .sheets_browser import read_rows
+        try:url=self.pin_google_url()
+        except Exception as exc:self.pin_google_status.setText(sheets_api.user_error(exc));return
+        self._pin_google_run("Читання Google Sheets через браузер…",lambda:read_rows(url),done)
 
     def pin_google_preview(self):
-        try:
-            rows = sheets_api.read_rows(
-                self.pin_google_id(), self.pin_google_title(), limit=101)
-            grid = self.pin_google_table
-            headers = rows[0] if rows else [*sheets_exchange.PIN_FIELDS, "tags", "pin_id"]
-            grid.setColumnCount(max(8, len(headers)))
-            grid.setHorizontalHeaderLabels(
-                list(headers) + [""] * (grid.columnCount()-len(headers)))
-            data = rows[1:] if rows else []
-            grid.setRowCount(len(data))
-            for i, row in enumerate(data):
-                for j, cell in enumerate(row):
-                    grid.setItem(i, j, QTableWidgetItem(str(cell)))
-            self.pin_google_status.setText(f"Preview: {len(data)} rows (max 100)")
-        except Exception as exc:
-            self.pin_google_status.setText(f"Preview error: {exc}")
+        def done(rows):
+            headers=rows[0] if rows else [*sheets_exchange.PIN_FIELDS,"tags","pin_id"]
+            self.pin_google_render(headers,[dict(zip(headers,row)) for row in rows[1:101]])
+            self.pin_google_status.setText(f"Перегляд: {max(0,len(rows)-1)} рядків (показано до 100)")
+        self._pin_google_read(done)
+
+    def _pin_google_file(self,done):
+        from .google_sheets_link import read_csv_file
+        path,_=QFileDialog.getOpenFileName(self,"CSV з потрібного аркуша Google Sheets","","CSV (*.csv)")
+        if path:self._pin_google_run("Читання CSV з браузера…",lambda:read_csv_file(path),done)
+
+    def _pin_google_prepare_export(self,remote):
+        from .google_sheets_link import pending_pin_rows,write_export_csv
+        headers=[*sheets_exchange.PIN_FIELDS,"tags","pin_id"]
+        local=sheets_exchange.export_pin_rows_with_ids(self.storage)
+        pending=pending_pin_rows(remote,local,headers)
+        if not pending:
+            self.pin_google_status.setText(f"Нових рядків немає; відомих {len(local)}. Google не змінено.");return
+        path,_=QFileDialog.getSaveFileName(self,"CSV тільки нових пінів","Pinterest_new_pins.csv","CSV (*.csv)")
+        if not path:return
+        write_export_csv(path,headers,pending,include_headers=not bool(remote))
+        self.pin_google_status.setText(f"Підготовлено CSV: {len(pending)} нових; {len(local)-len(pending)} пропущено. У Google: Файл → Імпорт → додати до поточного аркуша. Не замінюйте наявні дані. Запис у Google ще не виконано.")
+        webbrowser.open(self.pin_google_url())
 
     def pin_google_sync(self):
-        """Preview ID-based outbound sync; explicit approval before append."""
+        from .sheets_browser import append_pins
         try:
-            title = self.pin_google_title()
-            headers = [*sheets_exchange.PIN_FIELDS, "tags", "pin_id"]
-            local = sheets_exchange.export_pin_rows_with_ids(self.storage)
-            remote = sheets_api.read_rows(
-                self.pin_google_id(), title, limit=100001)
-            if remote and list(remote[0]) != headers:
-                raise ValueError(
-                    "Google worksheet columns differ. Sync cancelled; no changes.")
-            if remote and any(row and (len(row) < 8 or not str(row[7]).strip())
-                              for row in remote[1:]):
-                raise ValueError(
-                    "Existing rows without pin_id. Sync cancelled to prevent duplicates.")
-            ids = [str(row[7]).strip() for row in remote[1:]]
-            if len(ids) != len(set(ids)):
-                raise ValueError("Duplicate pin_id in Google Sheets; sync cancelled.")
-            existing = set(ids)
-            new = sum(str(record["pin_id"]) not in existing for record in local)
-            skipped = len(local) - new
-            answer = QMessageBox.question(
-                self, "Confirm PIN synchronization",
-                f"Worksheet: {title}\n"
-                f"New pins to append: {new}\n"
-                f"Already synchronized: {skipped}\n"
-                "Direction: Pinterest OS → Google Sheets only.\n"
-                "Existing rows will not be updated or deleted. Continue?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                self.pin_google_status.setText("Synchronization cancelled; no Google changes.")
-                return
-            added, skipped = sheets_api.append_unique_pins(
-                self.pin_google_id(), title, headers, local)
-            self.pin_google_preview()
-            self.pin_google_status.setText(
-                f"Sync complete: {added} new rows, {skipped} skipped. "
-                "Existing rows unchanged.")
-        except Exception as exc:
-            self.pin_google_status.setText(f"Sync failed (no confirmed completion): {exc}")
+            url=self.pin_google_url()
+            headers=[*sheets_exchange.PIN_FIELDS,"tags","pin_id"]
+            local=sheets_exchange.export_pin_rows_with_ids(self.storage)
+        except Exception as exc:self.pin_google_status.setText(sheets_api.user_error(exc));return
+        if not local:self.pin_google_status.setText("Немає локальних пінів.");return
+        if QMessageBox.question(self,"Автоматична синхронізація","Додати тільки нові pin_id до аркуша за збереженим посиланням? Наявні рядки не замінюються. Підтвердьте, що ніхто не редагує цей аркуш одночасно.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        def done(result):
+            added,skipped=result
+            self.pin_google_local_preview()
+            self.pin_google_status.setText(f"Google Sheets: підтверджено додано {added}; відомих {skipped}.")
+        self._pin_google_run("Браузер: перевірка ID, додавання та контроль запису…",lambda:append_pins(url,headers,local),done)
+
+    def pin_google_sync_csv(self):
+        self._pin_google_file(self._pin_google_prepare_export)
+
+    def _pin_google_import_rows(self,rows):
+        self.settings_page.import_google_pins(rows=rows)
+        msg=self.settings_page.sheet_status.text()
+        self.pin_google_local_preview()
+        self.pin_google_status.setText(msg)
 
     def pin_google_import(self):
-        try:
-            self.settings_page.sheet_tab.clear()
-            self.settings_page.sheet_tab.addItem(self.pin_google_title())
-            self.settings_page.import_google_pins()
-            self.pin_google_local_preview()
-            self.pin_google_status.setText(self.settings_page.sheet_status.text())
-        except Exception as exc:
-            self.pin_google_status.setText(f"Import error: {exc}")
+        self._pin_google_read(self._pin_google_import_rows)
+
+    def pin_google_import_csv(self):
+        self._pin_google_file(self._pin_google_import_rows)
 
     def pin_google_export(self):
-        """Export the saved SQLite pins to the selected remote worksheet.
-
-        Only append missing pin IDs. An empty worksheet gets eight headers.
-        Never overwrite incompatible or existing user rows.
-        """
-        try:
-            title = self.pin_google_title()
-            spreadsheet_id = self.pin_google_id()
-            headers = [*sheets_exchange.PIN_FIELDS, "tags", "pin_id"]
-            records = sheets_exchange.export_pin_rows_with_ids(self.storage)
-            if not records:
-                self.pin_google_status.setText(
-                    "Немає збережених локальних пінів для експорту.")
-                return
-            # Read-only preflight: surface incompatible headers before approval.
-            remote = sheets_api.read_rows(spreadsheet_id, title, limit=100001)
-            if remote and list(remote[0]) != headers:
-                raise ValueError(
-                    "У Google аркуші інші заголовки. Експорт зупинено "
-                    "без зміни наявних даних.")
-            existing = {str(row[7]).strip() for row in remote[1:]
-                        if len(row) > 7 and str(row[7]).strip()}
-            new_count = sum(str(r["pin_id"]) not in existing for r in records)
-            answer = QMessageBox.question(
-                self, "Підтвердити експорт пінів",
-                f"Аркуш: {title}\n"
-                f"Локальних пінів: {len(records)}\n"
-                f"Нових для додавання: {new_count}\n"
-                "Порожній аркуш отримає 8 заголовків (A:H).\n"
-                "Існуючі рядки не перезаписуються. Продовжити?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
-                self.pin_google_status.setText(
-                    "Експорт скасовано; Google Sheets не змінено.")
-                return
-            added, skipped = sheets_api.append_unique_pins(
-                spreadsheet_id, title, headers, records)
-            self.pin_google_status.setText(
-                f"Експорт завершено: додано {added}; пропущено {skipped}.")
-            # Keep the local staging grid visible and refresh it from SQLite.
-            self.pin_google_local_preview()
-            self.pin_google_status.setText(
-                f"Експорт завершено: додано {added}; пропущено {skipped}. "
-                "Перевірте результат кнопкою Preview Google rows.")
-        except Exception as exc:
-            self.pin_google_status.setText(
-                f"Помилка експорту ({type(exc).__name__}): {exc}")
+        self.pin_google_sync()
 
     def build_catalog(self, content: QVBoxLayout, table: str) -> None:
         panel, body = card()
@@ -1197,7 +1282,11 @@ class MainWindow(QMainWindow):
             for j, field in enumerate(fields):
                 value = (counts.get(row["id"], 0) if table == "boards" and field == "linked_pins"
                          else row.get(field))
+                if table=="pins" and field=="title":
+                    from .pin_identity import display
+                    value=display(self.storage,row["id"],str(value or ""))
                 grid.setItem(i, j, QTableWidgetItem(str(value if value is not None else "")))
+        if table=="pins":grid.setColumnHidden(0,True)
         grid.resizeColumnsToContents()
 
     def edit_record(self, table: str, record: dict | None = None) -> None:
@@ -1237,12 +1326,14 @@ class MainWindow(QMainWindow):
         self.open_page('PIN')
 
     def resume_editor_tab(self):
+        if self._closing:return
         if getattr(self.pin_designer, "_canvas_pin_id", None) is None:
             return
         self.open_page("PIN")
         self.pin_tabs.setCurrentWidget(self.pin_designer)
 
     def apply_ui_language(self):
+        if self._closing:return
         from .i18n_uk import apply_language, UK
         language = self.recent_settings.value("appearance/language", "en", str)
         apply_language(self, language)
@@ -1266,7 +1357,27 @@ class MainWindow(QMainWindow):
         else:
             self.calendar_page.add_schedule(kind=kind,content_id=content_id)
 
+    def place_pinterest_import(self, in_pin):
+        # One shared widget, worker, credentials, preview and confirmation state.
+        panel = self.settings_page.pinterest_import
+        target = self.pin_import_layout if in_pin else self.settings_page.pinterest_layout
+        panel.set_import_only(in_pin)
+        if target.indexOf(panel) >= 0:
+            return
+        previous = self.settings_page.pinterest_layout if in_pin else self.pin_import_layout
+        previous.removeWidget(panel)
+        target.addWidget(panel)
+        panel.show()
+
+    def pin_import_tab_changed(self, *_):
+        if self.pages.currentIndex() == MENU.index("PIN") and self.pin_tabs.currentWidget() is self.pin_import_tab:
+            self.place_pinterest_import(True)
+
     def open_page(self, name: str) -> None:
+        if name == "SETTINGS":
+            self.place_pinterest_import(False)
+        elif name == "PIN" and self.pin_tabs.currentWidget() is self.pin_import_tab:
+            self.place_pinterest_import(True)
         if name == 'PIN':
             self.refresh('pins')
         elif name == 'CONTENT FACTORY':
@@ -1276,7 +1387,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentIndex(MENU.index(name))
         for key, button in self.nav_buttons.items():
             button.setChecked(key == name)
-        self.statusBar().showMessage(f"{name}  •  SQLite connected  •  No API")
+        self.statusBar().showMessage(f"{name}  •  SQLite connected")
 
     def record_elapsed(self) -> None:
         if self.session_id is None:
@@ -1323,9 +1434,17 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Session stopped. Data saved.")
 
     def closeEvent(self, event) -> None:
-        importer = self.settings_page.pinterest_import.worker
-        if importer and importer.isRunning():
-            self.statusBar().showMessage('Триває запит Pinterest API. Закриття після завершення запиту.')
+        if self.pin_google_task is not None or getattr(self.settings_page,"google_task",None) is not None:
+            self.statusBar().showMessage("Триває операція Google Sheets.")
+            event.ignore()
+            return
+        analytics_worker = self.analytics_page.api_panel.worker
+        if (analytics_worker and analytics_worker.isRunning()) or self.analytics_page.api_panel.export_task is not None:
+            self.statusBar().showMessage("Спочатку завершіть синхронізацію аналітики Pinterest.")
+            event.ignore()
+            return
+        if self.settings_page.pinterest_import._busy:
+            self.statusBar().showMessage('Триває отримання або імпорт пінів Pinterest. Закриття після завершення операції.')
             event.ignore()
             return
         worker = self.content_factory_page.worker
@@ -1343,6 +1462,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Project save failed", str(exc))
                 event.ignore()
                 return
+        self._closing = True
+        self.pin_thumbnails.cancel()
         self.stop_session()
         self.storage.close()
         event.accept()

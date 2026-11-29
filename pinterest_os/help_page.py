@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from PyQt6.QtWidgets import QApplication, QTextBrowser
+from .analytics_help import ANALYTICS_GUIDE, ANALYTICS_CHECKLIST
+from .pin_import_help import PIN_IMPORT_GUIDE, PIN_IMPORT_CHECKLIST
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QTabWidget, QPlainTextEdit,
     QPushButton, QComboBox, QHBoxLayout, QCheckBox, QScrollArea,
@@ -13,11 +16,11 @@ GUIDES = {
     "PIN": "",
     "BOARD": "Create boards with accurate names and descriptions. Review SEO warnings; they are guidance, not ranking guarantees.",
     "CALENDAR": "Plan publishing slots. A planned slot does not mean a pin was posted.",
-    "PUBLISHING": "Open Pinterest in your browser, publish manually, then confirm the outcome in the app. No Pinterest API or auto-posting.",
-    "ANALYTICS": "Import measured Pinterest metrics with local pin IDs. Imported numbers are user-provided, not independently verified.",
+    "PUBLISHING": "Open Pinterest in your browser, publish manually, then confirm the outcome in the app. Pinterest API is read-only; no auto-posting.",
+    "ANALYTICS": ANALYTICS_GUIDE,
     "REPORTS": "Inspect product estimates and reconciliation warnings. Estimated contribution is NOT verified net profit.",
     "TIME": "Start/pause/stop the session using the main window. Assign task and pin to future tracked time.",
-    "SETTINGS": "Configure appearance and optionally authorize Google Sheets. Review imports before accepting. Google exports create NEW tabs.",
+    "SETTINGS": "Configure appearance, Pinterest API access in Linux Keyring and Google Sheets editor links. Review imports before accepting. Analytics exports append to the existing journal.",
     "HELP": "Read the guide, complete the exercise, and run local diagnostics. Diagnostics never modify records.",
 }
 
@@ -26,8 +29,8 @@ LESSONS = (
     ("2. Produce", "In PIN create a DRAFT linked to that product and board. Check image, title, description and destination."),
     ("3. Plan", "In CALENDAR schedule a slot. Confirm that it remains only a plan until you publish."),
     ("4. Publish manually", "In PUBLISHING open Pinterest, post manually, then record the result. Never mark an unverified post as published."),
-    ("5. Measure", "Import actual metrics in ANALYTICS, review estimated contribution in REPORTS, and check time cost in TIME."),
-    ("6. Protect", "Create a project backup in FILE. If using Google Sheets, export to a new worksheet and verify the row count."),
+    ("5. Measure", "Synchronize Pinterest API in АНАЛІТИКА → ГРАФІКИ, check READY coverage, review estimated contribution in REPORTS, and check time cost in TIME."),
+    ("6. Protect", "Create a project backup in FILE. If using Google Sheets, append to the configured analytics worksheet and verify the new rows."),
 )
 
 
@@ -195,7 +198,7 @@ def diagnostics(storage):
     foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
     result.append(f"Foreign key violations: {len(foreign_keys)}")
     for table in ("products", "boards", "pins", "pin_schedule",
-                  "pinterest_metrics", "time_entries"):
+                  "pinterest_metrics", "pinterest_api_daily", "time_entries"):
         try:
             count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             result.append(f"{table}: {count}")
@@ -263,6 +266,95 @@ class HelpPage(QWidget):
         pin_help_layout.addWidget(reset)
         tabs.addTab(pin_help, "ПІН — чек-лист")
 
+        import_help = QWidget()
+        import_layout = QVBoxLayout(import_help)
+        import_layout.addWidget(QLabel("ЗАВАНТАЖЕННЯ ПІНІВ З PINTEREST — 33 кроки"))
+        import_tabs = QTabWidget()
+        import_layout.addWidget(import_tabs, 1)
+        self.pin_import_guide = QTextBrowser()
+        self.pin_import_guide.setOpenExternalLinks(True)
+        self.pin_import_guide.setMarkdown(PIN_IMPORT_GUIDE)
+        import_tabs.addTab(self.pin_import_guide, "ПОКРОКОВА ІНСТРУКЦІЯ")
+        copy_import_guide = QPushButton("КОПІЮВАТИ ІНСТРУКЦІЮ")
+        copy_import_guide.clicked.connect(lambda: QApplication.clipboard().setText(PIN_IMPORT_GUIDE))
+        import_layout.addWidget(copy_import_guide)
+
+        import_checklist = QWidget()
+        import_check_layout = QVBoxLayout(import_checklist)
+        self.pin_import_checkboxes = []
+        self.pin_import_check_total = sum(len(tasks) for _, tasks in PIN_IMPORT_CHECKLIST)
+        self.pin_import_check_progress = QProgressBar()
+        self.pin_import_check_progress.setRange(0, self.pin_import_check_total)
+        import_check_layout.addWidget(self.pin_import_check_progress)
+        self.pin_import_check_count = QLabel()
+        import_check_layout.addWidget(self.pin_import_check_count)
+        import_scroll = QScrollArea()
+        import_scroll.setWidgetResizable(True)
+        import_inner = QWidget()
+        import_inner_layout = QVBoxLayout(import_inner)
+        for heading, tasks in PIN_IMPORT_CHECKLIST:
+            section = QLabel(heading)
+            section.setStyleSheet("font-weight: 700; margin-top: 12px;")
+            import_inner_layout.addWidget(section)
+            for task in tasks:
+                check = QCheckBox(task)
+                check.toggled.connect(self.update_pin_import_check_progress)
+                self.pin_import_checkboxes.append(check)
+                import_inner_layout.addWidget(check)
+        import_inner_layout.addStretch()
+        import_scroll.setWidget(import_inner)
+        import_check_layout.addWidget(import_scroll)
+        reset_import = QPushButton("СКИНУТИ ПОЗНАЧКИ")
+        reset_import.clicked.connect(self.reset_pin_import_checklist)
+        import_check_layout.addWidget(reset_import)
+        import_tabs.addTab(import_checklist, "КОНТРОЛЬНИЙ ЧЕК-ЛИСТ")
+        self.update_pin_import_check_progress()
+        tabs.addTab(import_help, "ПІН — імпорт та синхронізація")
+
+        analytics_help = QWidget()
+        analytics_layout = QVBoxLayout(analytics_help)
+        analytics_layout.addWidget(QLabel("АНАЛІТИКА PINTEREST — інструкція, 32 кроки та контрольний чек-лист"))
+        analytics_tabs = QTabWidget()
+        analytics_layout.addWidget(analytics_tabs, 1)
+        self.analytics_guide = QTextBrowser()
+        self.analytics_guide.setOpenExternalLinks(True)
+        self.analytics_guide.setMarkdown(ANALYTICS_GUIDE)
+        analytics_tabs.addTab(self.analytics_guide, "ПОКРОКОВА ІНСТРУКЦІЯ")
+        copy_guide = QPushButton("КОПІЮВАТИ ІНСТРУКЦІЮ")
+        copy_guide.clicked.connect(lambda: QApplication.clipboard().setText(ANALYTICS_GUIDE))
+        analytics_layout.addWidget(copy_guide)
+        checklist = QWidget()
+        checklist_layout = QVBoxLayout(checklist)
+        self.analytics_checkboxes = []
+        self.analytics_check_progress = QProgressBar()
+        self.analytics_check_total = sum(len(tasks) for _, tasks in ANALYTICS_CHECKLIST)
+        self.analytics_check_progress.setRange(0, self.analytics_check_total)
+        self.analytics_check_count = QLabel()
+        checklist_layout.addWidget(self.analytics_check_progress)
+        checklist_layout.addWidget(self.analytics_check_count)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        inner_layout = QVBoxLayout(inner)
+        for heading, tasks in ANALYTICS_CHECKLIST:
+            section = QLabel(heading)
+            section.setStyleSheet("font-weight: 700; margin-top: 12px;")
+            inner_layout.addWidget(section)
+            for task in tasks:
+                check = QCheckBox(task)
+                check.toggled.connect(self.update_analytics_check_progress)
+                self.analytics_checkboxes.append(check)
+                inner_layout.addWidget(check)
+        inner_layout.addStretch()
+        scroll.setWidget(inner)
+        checklist_layout.addWidget(scroll)
+        reset_analytics = QPushButton("СКИНУТИ ПОЗНАЧКИ")
+        reset_analytics.clicked.connect(self.reset_analytics_checklist)
+        checklist_layout.addWidget(reset_analytics)
+        analytics_tabs.addTab(checklist, "КОНТРОЛЬНИЙ ЧЕК-ЛИСТ")
+        self.update_analytics_check_progress()
+        tabs.addTab(analytics_help, "АНАЛІТИКА — Pinterest API")
+
         lessons = QWidget()
         lessons_layout = QVBoxLayout(lessons)
         self.lesson_selector = QComboBox()
@@ -290,8 +382,8 @@ class HelpPage(QWidget):
         trouble = QPlainTextEdit()
         trouble.setReadOnly(True)
         trouble.setPlainText(
-            "Google Sheets: OAuth requires a local desktop-client JSON and an unlocked OS keyring. "
-            "Never commit credentials.\n\n"
+            "Google Sheets: use the saved editor link, sign in manually in the dedicated Chrome profile if needed, then close that window before export. No separate Google OAuth setup for this workflow.\n\n"
+            "Pinterest API: see АНАЛІТИКА — Pinterest API for token renewal, HTTP errors, READY coverage and synchronization. Never commit credentials.\n\n"
             "Duplicate import: review the source and existing local records; do not bypass conflict checks.\n\n"
             "Missing metrics: verify local pin IDs, date format YYYY-MM-DD, and nonnegative counts.\n\n"
             "Database error: stop editing, preserve the project, create a backup, and inspect diagnostics.\n\n"
@@ -301,6 +393,24 @@ class HelpPage(QWidget):
         self.show_guide()
         self.show_lesson()
         self.run_diagnostics()
+
+    def update_pin_import_check_progress(self, *_):
+        done = sum(check.isChecked() for check in self.pin_import_checkboxes)
+        self.pin_import_check_progress.setValue(done)
+        self.pin_import_check_count.setText(f"{done} із {self.pin_import_check_total} пунктів виконано (позначки не змінюють дані програми)")
+
+    def reset_pin_import_checklist(self):
+        for check in self.pin_import_checkboxes:
+            check.setChecked(False)
+
+    def update_analytics_check_progress(self, *_):
+        done = sum(check.isChecked() for check in self.analytics_checkboxes)
+        self.analytics_check_progress.setValue(done)
+        self.analytics_check_count.setText(f"{done} із {self.analytics_check_total} пунктів виконано (позначки не змінюють дані програми)")
+
+    def reset_analytics_checklist(self):
+        for check in self.analytics_checkboxes:
+            check.setChecked(False)
 
     def update_pin_check_progress(self, *_):
         done = sum(check.isChecked() for check in self.pin_checkboxes)

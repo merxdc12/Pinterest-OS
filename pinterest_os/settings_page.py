@@ -45,6 +45,7 @@ class SettingsPage(QWidget):
         sheets_layout = make_tab("Google Sheets")
         diagnostics_layout = make_tab("Diagnostics")
         pinterest_layout = make_tab("Pinterest — імпорт")
+        self.pinterest_layout = pinterest_layout
         from .pinterest_import_page import PinterestImportPage
         self.pinterest_import = PinterestImportPage(storage)
         self.pinterest_import.imported.connect(self.refresh_after_pinterest_import)
@@ -120,6 +121,10 @@ class SettingsPage(QWidget):
             "and writing require a separate authorized integration.")
         self.sheet_status.setWordWrap(True)
         sheet_form.addRow(self.sheet_status)
+        from .busy_operation import BusyIndicator
+        self.google_busy=BusyIndicator()
+        self.google_task=None
+        sheet_form.addRow(self.google_busy)
         save_sheet = QPushButton("Validate and save link")
         save_sheet.clicked.connect(self.save_sheet_link)
         sheet_form.addRow(save_sheet)
@@ -134,6 +139,7 @@ class SettingsPage(QWidget):
         connect_google = QPushButton("Connect Google (OAuth desktop)")
         connect_google.clicked.connect(self.connect_google)
         sheet_form.addRow(connect_google)
+        self.google_form=sheets
         disconnect_google = QPushButton("Disconnect Google (local credentials)")
         disconnect_google.clicked.connect(self.disconnect_google)
         sheet_form.addRow(disconnect_google)
@@ -165,6 +171,17 @@ class SettingsPage(QWidget):
             button = QPushButton(caption)
             button.clicked.connect(lambda checked=False, item=kind: self.export_google(item))
             sheet_form.addRow(button)
+        # Link-only workflow: legacy OAuth controls are not exposed.
+        for control in (connect_google,disconnect_google,self.sheet_tab,list_tabs,preview_private,import_products,export_products,export_reports,import_metrics):
+            control.hide()
+        for control in sheets.findChildren(QPushButton):
+            if control.text().startswith("Export "):control.hide()
+        selected_label=sheet_form.labelForField(self.sheet_tab)
+        if selected_label:selected_label.hide()
+        self.sheet_status.setText("Режим посилання редактора. Без OAuth. Для приватних аркушів використовуйте браузер та CSV.")
+        open_link=QPushButton("ВІДКРИТИ GOOGLE SHEETS")
+        open_link.clicked.connect(lambda: self.open_editor_link())
+        sheet_form.addRow(open_link)
         sheets.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         sheets_layout.addWidget(sheets, 0)
         sheets_layout.addStretch(1)
@@ -214,6 +231,7 @@ class SettingsPage(QWidget):
             window.refresh("boards")
             window.refresh("pins")
             window.pin_designer.reload_pins()
+            window.pin_google_local_preview()
             window.calendar_page.refresh()
         self.refresh()
 
@@ -253,6 +271,13 @@ class SettingsPage(QWidget):
             "Local account identifiers saved. Sign in separately in the browser; "
             "no passwords, OAuth tokens or automatic Drive access are stored.")
 
+    def open_editor_link(self):
+        try:
+            from .sheets_browser import open_profile
+            value=self.sheet_url.text().strip();open_profile(value)
+            self.sheet_status.setText("Вікно відкрите без таймера. Увійдіть, збережіть зміни та закрийте його самостійно.")
+        except Exception as exc:self.sheet_status.setText(sheets_api.user_error(exc))
+
     def save_sheet_link(self):
         value = self.sheet_url.text().strip()
         if not value:
@@ -265,6 +290,7 @@ class SettingsPage(QWidget):
             return
         self.preferences.setValue("sheets/url", value)
         self.preferences.sync()
+        if hasattr(self.window(),"pin_google_link"):self.window().pin_google_link.setText(value)
         if self.preferences.status() != QSettings.Status.NoError:
             self.sheet_status.setText("Could not save spreadsheet URL.")
             return
@@ -280,7 +306,7 @@ class SettingsPage(QWidget):
         except Exception as exc:
             self.sheet_status.setText(
                 f"Public preview unavailable: {type(exc).__name__}: {exc}. "
-                "Private sheets require authorization.")
+                "Відкрийте таблицю у браузері та завантажте CSV.")
             return
         self.sheet_preview.setPlainText(
             "\n".join(" | ".join(cell[:100] for cell in row[:12]) for row in rows))
@@ -292,20 +318,28 @@ class SettingsPage(QWidget):
         return parse_sheet_url(self.sheet_url.text().strip())[0]
 
     def _google_error(self, exc):
-        self.sheet_status.setText(f"Google Sheets operation failed: {type(exc).__name__}: {exc}")
+        self.sheet_status.setText(sheets_api.user_error(exc))
 
     def connect_google(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Google OAuth Desktop client JSON", "",
-            "JSON files (*.json)")
-        if not path:
-            return
-        try:
-            sheets_api.connect(path)
-        except Exception as exc:
-            self._google_error(exc)
-            return
-        self.sheet_status.setText("Google OAuth completed. Credentials stored in OS keyring.")
+        if self.google_task is not None:return
+        path, _ = QFileDialog.getOpenFileName(self,"Google OAuth — Desktop client JSON","","JSON files (*.json)")
+        if not path:return
+        from .busy_operation import Task
+        self.google_busy.begin("Авторизація Google у браузері…")
+        self.sheet_status.setText("Завершіть вхід у Google та підтвердьте доступ у браузері.")
+        controls=[*self.google_form.findChildren(QPushButton),self.sheet_tab,self.sheet_url]
+        for control in controls:control.setEnabled(False)
+        task=Task(lambda:sheets_api.connect(path),self);self.google_task=task
+        def finish(message):
+            task.wait()
+            self.google_task=None
+            self.google_busy.end()
+            for control in controls:control.setEnabled(True)
+            self.sheet_status.setText(message)
+            task.deleteLater()
+        task.success.connect(lambda _:finish("Google OAuth: підключено. Ключі збережено у Keyring. Завантажте аркуші."))
+        task.failure.connect(finish)
+        task.start()
 
     def disconnect_google(self):
         try:
@@ -317,15 +351,24 @@ class SettingsPage(QWidget):
         self.sheet_status.setText("Local Google credentials removed. Revoke app access in Google separately.")
 
     def list_google_tabs(self):
-        try:
-            tabs = sheets_api.worksheets(self._google_id())
-        except Exception as exc:
-            self._google_error(exc)
-            return
-        self.sheet_tab.clear()
-        for gid, title in tabs:
-            self.sheet_tab.addItem(title, gid)
-        self.sheet_status.setText(f"Authorized access: {len(tabs)} worksheets found.")
+        if self.google_task is not None:return
+        try: id=self._google_id()
+        except Exception as exc:self._google_error(exc);return
+        from .busy_operation import Task
+        self.google_busy.begin("Отримання аркушів Google…")
+        controls=[*self.google_form.findChildren(QPushButton),self.sheet_tab,self.sheet_url]
+        for control in controls:control.setEnabled(False)
+        task=Task(lambda:sheets_api.worksheets(id),self);self.google_task=task
+        def finish():
+            task.wait();self.google_task=None;self.google_busy.end()
+            for control in controls:control.setEnabled(True)
+            task.deleteLater()
+        def done(tabs):
+            finish();self.sheet_tab.clear()
+            for gid,title in tabs:self.sheet_tab.addItem(title,gid)
+            self.sheet_status.setText(f"Авторизований доступ: {len(tabs)} аркушів.")
+        def fail(msg):finish();self.sheet_status.setText(msg)
+        task.success.connect(done);task.failure.connect(fail);task.start()
 
     def _selected_title(self):
         if self.sheet_tab.currentIndex() < 0:
@@ -444,12 +487,12 @@ class SettingsPage(QWidget):
         except Exception as exc:
             self._google_error(exc)
 
-    def import_google_pins(self):
+    def import_google_pins(self, rows=None):
         """Import only genuinely new remote PIN IDs; never duplicate local pins."""
         headers = [*sheets_exchange.PIN_FIELDS, "tags", "pin_id"]
         try:
-            rows = sheets_api.read_rows(self._google_id(), self._selected_title(),
-                                        limit=10001)
+            if rows is None or isinstance(rows,bool):
+                rows = sheets_api.read_rows(self._google_id(), self._selected_title(),limit=10001)
             if not rows or list(rows[0]) != headers:
                 raise ValueError("Expected 8 PIN columns: " + ", ".join(headers))
             if len(rows) > 10001:
@@ -463,7 +506,9 @@ class SettingsPage(QWidget):
                 values = list(raw) + [""] * max(0, 8-len(raw))
                 if len(values) > 8:
                     raise ValueError(f"Row {index}: too many columns")
-                remote_id = str(values[7]).strip()
+                from .pin_identity import validate as validate_pin_id
+                remote_id = validate_pin_id(str(values[7]).strip())
+                values[7] = remote_id
                 if not remote_id:
                     raise ValueError(f"Row {index}: missing pin_id")
                 if remote_id in incoming_ids:
@@ -500,27 +545,18 @@ class SettingsPage(QWidget):
             return
         try:
             with self.storage.conn:
-                previous_ids = {row["id"] for row in self.storage.all("pins")}
-                count = sheets_exchange.import_pin_rows(self.storage, records)
-                local_ids = sorted(
-                    row["id"] for row in self.storage.all("pins")
-                    if row["id"] not in previous_ids)
-                if len(local_ids) != count:
-                    raise RuntimeError("Imported pin ID count mismatch")
-                self.storage.conn.execute(
-                    "CREATE TABLE IF NOT EXISTS google_pin_export_ids "
-                    "(pin_id INTEGER PRIMARY KEY, export_id TEXT NOT NULL UNIQUE)")
-                for local_id, values in zip(local_ids, unseen):
-                    self.storage.conn.execute(
-                        "UPDATE pins SET tags=? WHERE id=?",
-                        (values[6], local_id))
-                    self.storage.conn.execute(
-                        "INSERT INTO google_pin_export_ids(pin_id,export_id) VALUES(?,?)",
-                        (local_id, values[7]))
+                from .pin_identity import adopt_imported
+                count=len(records)
+                for record,values in zip(records,unseen):
+                    cursor=self.storage.conn.execute(
+                        "INSERT INTO pins(title,description,destination_url,status,board_id,product_id,created_at,tags) VALUES(?,?,?,?,?,?,?,?)",
+                        (*record,values[6]))
+                    adopt_imported(self.storage.conn,int(cursor.lastrowid),values[7])
             self.sheet_status.setText(f"Imported {count} new pins; existing pins unchanged.")
             window = self.window()
             if hasattr(window, "refresh") and hasattr(window, "tables"):
                 window.refresh("pins")
+                window.pin_designer.reload_pins()
         except Exception as exc:
             self._google_error(exc)
 

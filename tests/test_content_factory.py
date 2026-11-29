@@ -134,7 +134,7 @@ def test_campaign_idempotent_and_editable(factory):
         factory.edit_slot(slots[0]['id'], source_id=source, board_id=None, content_type='PRODUCT', scheduled_at='2026-03-01T11:00')
 
 
-@pytest.mark.parametrize('month,mix', [('2026-13', (6, 3, 3)), ('2026-11', (6, 4, 3)), ('2026-11', (-1, 10, 3)), ('2026-11', (6.0, 3, 3))])
+@pytest.mark.parametrize('month,mix', [('2026-13', (6, 3, 3)), ('2026-11', (55, 3, 3)), ('2026-11', (-1, 10, 3)), ('2026-11', (6.0, 3, 3))])
 def test_invalid_campaign(factory, month, mix):
     with pytest.raises(ValueError):
         factory.create_campaign('Invalid', month, mix)
@@ -429,3 +429,107 @@ def test_plan_cancel_and_delete_keep_factory_consistent(factory,tmp_path):
     factory.review(sid,approve=True,note='Editor reapproved')
     assert factory.export_slot(sid)==pid
     assert factory.slot(sid)['schedule_id'] is not None
+
+
+def test_flexible_campaign_and_utm(factory, tmp_path):
+    for n in (1,17,60):
+        cid=factory.create_campaign('Batch '+str(n),'2026-02',(n,0,0))
+        slots=factory.slots(cid)
+        assert len(slots)==n
+        assert len({s['scheduled_at'] for s in slots})==n
+        assert cid==factory.create_campaign('Batch '+str(n),'2026-02',(1,0,0))
+        assert len(factory.slots(cid))==n
+    cid,sid=prepared(factory,tmp_path)
+    factory.review(sid,approve=True,note='Editor')
+    pid=factory.export_slot(sid)
+    from pinterest_os import content_plan as plan
+    entry=plan.get_entry(factory.storage,factory.slot(sid)['schedule_id'])
+    assert entry['tracking_code'].startswith('pint_')
+    assert entry['campaign']==f'factory-{cid}'
+    assert entry['original_url']=='https://ithutir.com/article'
+    assert not plan.issues(factory.storage,entry)
+    factory.export_slot(sid)
+    assert factory.conn.execute('SELECT COUNT(*) FROM pin_tracking').fetchone()[0]==1
+    plan.confirm(factory.storage,entry['id'])
+    from pinterest_os.pinterest_api_analytics import FIELDS
+    for day,status,i,s,c in [('2026-11-25','READY',50,2,4),('2026-11-26','PROCESSING',None,None,None)]:
+        values=dict.fromkeys(FIELDS,'')
+        values.update(account='ithutir',scope='PIN',remote_id='12345',date=day,utm_source='pint',utm_content=entry['tracking_code'],data_status=status,impressions=i,saves=s,outbound_clicks=c,fetched_at='2026-11-27T19:00:00+00:00')
+        with factory.conn:factory.conn.execute('INSERT INTO pinterest_api_daily VALUES('+','.join('?' for _ in FIELDS)+')',tuple(values[k] for k in FIELDS))
+    row=factory.api_campaign_metrics(cid)[0]
+    assert row['link']=='UTM' and row['remote_id']=='12345'
+    assert (row['impressions'],row['saves'],row['clicks'],row['ready'],row['received'])==(50,2,4,1,2)
+    with factory.conn:
+        factory.conn.execute("INSERT INTO pinterest_api_daily SELECT account,scope,'67890',date,board_id,title,destination_url,utm_source,utm_campaign,utm_content,data_status,impressions,saves,outbound_clicks,fetched_at FROM pinterest_api_daily WHERE remote_id='12345'")
+    assert factory.api_campaign_metrics(cid)[0]['link']=='AMBIGUOUS'
+    assert factory.api_campaign_metrics(cid)[0]['clicks'] is None
+
+
+def test_external_review_and_disclosure(factory,tmp_path):
+    cid,sid=prepared(factory,tmp_path)
+    slot=factory.slot(sid)
+    source=factory.add_source('AFFILIATE','https://example.com/product?tag=partner','Partner')
+    factory.edit_slot(sid,source_id=source,board_id=slot['board_id'],content_type=slot['content_type'],scheduled_at=slot['scheduled_at'])
+    factory.save_copy(sid,'Partner','Affiliate link: I may earn a commission. View product.','Green design.',disclosure='Affiliate link: I may earn a commission.',image_review_hash=factory.image_hash(sid))
+    with pytest.raises(ValueError,match='external destination'):
+        factory.review(sid,approve=True,note='Editor')
+    factory.set_external_review(sid,True)
+    factory.review(sid,approve=True,note='Editor')
+    factory.export_slot(sid)
+    from pinterest_os import content_plan as plan
+    entry=plan.get_entry(factory.storage,factory.slot(sid)['schedule_id'])
+    assert entry['external_review']==1 and entry['affiliate']==1
+    assert entry['tracking_id'] is None and entry['destination_url']=='https://example.com/product?tag=partner'
+
+
+def test_slot_migration_preserves_dependent_data(factory,tmp_path):
+    cid,sid=prepared(factory,tmp_path)
+    factory.review(sid,approve=True,note='Editor')
+    snapshot=backup_database(factory.conn,tmp_path/'v1.sqlite3')
+    with sqlite3.connect(snapshot) as conn:
+        conn.execute('PRAGMA foreign_keys=OFF')
+        ddl=conn.execute("SELECT sql FROM sqlite_master WHERE name='campaign_slots'").fetchone()[0]
+        conn.execute(ddl.replace('CREATE TABLE campaign_slots','CREATE TABLE slots_old',1).replace('BETWEEN 1 AND 60','BETWEEN 1 AND 12'))
+        conn.execute('INSERT INTO slots_old SELECT * FROM campaign_slots')
+        conn.execute('DROP TABLE campaign_slots')
+        conn.execute('ALTER TABLE slots_old RENAME TO campaign_slots')
+        conn.execute('CREATE INDEX idx_content_slot_source ON campaign_slots(source_id)')
+    db=Storage(snapshot)
+    try:
+        f=ContentFactory(db)
+        assert db.migration_backup and db.migration_backup.exists()
+        assert f.slot(sid)==factory.slot(sid)
+        assert f.copy(sid)==factory.copy(sid)
+        assert f.rows('SELECT * FROM content_reviews')==factory.rows('SELECT * FROM content_reviews')
+        assert db.conn.execute('PRAGMA foreign_keys').fetchone()[0]==1
+        assert not db.conn.execute('PRAGMA foreign_key_check').fetchall()
+        assert len(f.slots(f.create_campaign('Large','2026-12',(20,0,0))))==20
+    finally:db.close()
+
+
+def test_intelligence_evidence_and_template(factory):
+    from pinterest_os import factory_intelligence as fi
+    source_id=factory.add_source('FREE_TOOL','https://ithutir.com/tool','Ohm Law Calculator',topic='Electronics')
+    assert factory.propose_keywords(source_id)>0
+    assert factory.propose_keywords(source_id)==0
+    assert all(r['search_volume'] is None and r['verification_status']=='UNVERIFIED' for r in factory.rows('SELECT * FROM keyword_evidence'))
+    src=factory.source(source_id)
+    found=fi.trends(src,'mock',lambda *_: {'trends':[{'keyword':'electronics projects','pct_growth_mom':42},{'keyword':'summer nails','pct_growth_mom':50}]})
+    assert len(found)==1 and found[0][0]=='electronics projects'
+    assert factory.save_trends(source_id,found)==1
+    assert factory.save_trends(source_id,found)==0
+    trend=factory.rows("SELECT * FROM keyword_evidence WHERE verification_status='VERIFIED'")[0]
+    assert trend['search_volume'] is None and '42%' in trend['metric_definition']
+    draft=fi.template(src,'LEAD_GEN')
+    assert draft['alt_text']=='' and len(draft['title'])<=100 and len(draft['description'])<=500
+    class Response:
+        def __enter__(self):return self
+        def __exit__(self,*_):pass
+        def read(self,*_):return json.dumps({'status':'completed','output':[{'type':'message','content':[{'type':'output_text','text':json.dumps(dict(title='Test',description='Draft',alt_text='Unseen image',disclosure=''))}]}]}).encode()
+    class Opener:
+        def open(self,req,timeout):
+            body=json.loads(req.data)
+            assert body['store'] is False and body['max_output_tokens']==1200
+            assert req.full_url=='https://api.openai.com/v1/responses'
+            return Response()
+    assert fi.openai_draft('prompt','mock-key','mock-model',opener=Opener())['alt_text']==''

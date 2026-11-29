@@ -255,3 +255,74 @@ def test_ukrainian_labels_preserve_internal_status(workspace):
     assert buttons.button(QDialogButtonBox.StandardButton.Yes).text().replace('&','')=='Так'
     apply_language(page,'en')
     page.close()
+
+
+def test_pin_library_filter_and_independent_version(workspace):
+    app,db,a,b,pins,carousel=workspace
+    original=pins[0]
+    db.update("pins",original,status="PUBLISHED",tags="engineering")
+    db.update("pins",pins[1],status="READY")
+    before=db.get("pins",original)
+    design=db.get_pin_design(original)
+    dialog=ScheduleDialog(db,QDate(2026,11,25))
+    assert dialog.pin.count()==3
+    assert dialog.pin.currentData()==pins[1]
+    dialog.pin_filter.setCurrentIndex(dialog.pin_filter.findData("PUBLISHED"))
+    assert dialog.pin.count()==1 and dialog.pin.currentData()==original
+    assert not dialog.save_button.isEnabled()
+    assert not dialog.version_button.isHidden()
+    with patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.No):
+        dialog.version_button.click()
+    assert len(db.all("pins"))==3
+    with patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.Yes):
+        dialog.version_button.click()
+    new_id=dialog.created_version_id
+    assert new_id!=original and dialog.pin.currentData()==new_id
+    assert db.get("pins",new_id)["status"]=="DRAFT"
+    assert db.get("pins",new_id)["tags"]=="engineering"
+    assert db.get("pins",original)==before
+    assert db.get_pin_design(original)==design
+    assert db.get_pin_design(new_id)["project_json"]==design["project_json"]
+    assert db.get_pin_design(new_id)["png_path"]==""
+    assert db.get_pin_design(new_id)["canva_design_id"]==""
+    assert dialog.save_button.isEnabled()
+    assert dialog.state.currentData()=="PLANNED"
+    dialog.state.setCurrentIndex(dialog.state.findData("READY"))
+    with patch.object(QMessageBox,"warning") as warn:
+        dialog.save()
+        assert warn.called
+    assert not plan.entries(db,"2026-11-01","2026-11-30")
+    dialog.state.setCurrentIndex(dialog.state.findData("PLANNED"))
+    dialog.save()
+    entry=plan.entries(db,"2026-11-01","2026-11-30")[0]
+    assert entry["pin_id"]==new_id and entry["tracking_code"].startswith("pint_")
+    assert db.get("pins",original)==before
+
+
+def test_disclosure_only_visible_for_affiliate(workspace):
+    app,db,a,b,pins,carousel=workspace
+    dialog=ScheduleDialog(db,QDate(2026,11,25),content_id=pins[0])
+    assert dialog.disclosure.isHidden()
+    assert dialog.disclosure_label.isHidden()
+    dialog.affiliate.setChecked(True)
+    assert not dialog.disclosure.isHidden()
+    assert not dialog.disclosure_label.isHidden()
+    dialog.disclosure.setText("Affiliate link")
+    dialog.affiliate.setChecked(False)
+    assert dialog.disclosure.isHidden()
+    dialog.save()
+    entry=plan.entries(db,"2026-11-01","2026-11-30")[0]
+    assert not entry["affiliate"] and entry["disclosure"]==""
+
+
+def test_open_version_editor_is_separate_from_schedule(workspace):
+    app,db,a,b,pins,carousel=workspace
+    db.update("pins",pins[0],status="PUBLISHED")
+    dialog=ScheduleDialog(db,QDate(2026,11,25),content_id=pins[0])
+    with patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.Yes):
+        dialog.version_button.click()
+    new_id=dialog.created_version_id
+    dialog.editor_button.click()
+    assert dialog.editor_pin_id==new_id and dialog.result()==0
+    assert db.get("pins",new_id)["status"]=="DRAFT"
+    assert not plan.entries(db,"2026-11-01","2026-11-30")

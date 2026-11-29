@@ -34,7 +34,10 @@ def _load():
     if not credentials.valid:
         if not credentials.refresh_token:
             raise RuntimeError("Google authorization expired. Reconnect.")
-        credentials.refresh(Request())
+        try:
+            credentials.refresh(Request())
+        except Exception as exc:
+            raise RuntimeError(user_error(exc)) from None
         keyring.set_password(SERVICE, ACCOUNT, credentials.to_json())
     return build("sheets", "v4", credentials=credentials, cache_discovery=False)
 
@@ -42,7 +45,7 @@ def _load():
 def connect(client_secret_file: str):
     keyring, _, Flow, _, _ = _dependencies()
     flow = Flow.from_client_secrets_file(client_secret_file, SCOPES)
-    credentials = flow.run_local_server(host="127.0.0.1", port=0, open_browser=True)
+    credentials = flow.run_local_server(host="127.0.0.1", port=0, open_browser=True, timeout_seconds=180)
     keyring.set_password(SERVICE, ACCOUNT, credentials.to_json())
     return True
 
@@ -107,6 +110,8 @@ def create_export_tab(spreadsheet_id: str, title: str, headers, records):
 def safe_cell(value):
     if value is None:
         return ""
+    if type(value) in (int,float):
+        return value
     text = str(value)
     if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
         return "'" + text
@@ -188,3 +193,15 @@ def append_unique_pins(spreadsheet_id: str, title: str, headers, records):
             valueInputOption="RAW", insertDataOption="INSERT_ROWS",
             body={"values": pending}).execute()
     return len(pending), len(records)-len(pending)
+
+def user_error(exc):
+    if type(exc).__name__=="RefreshError":
+        if "invalid_grant" in str(exc).lower():
+            return "Google OAuth: авторизацію прострочено або відкликано (invalid_grant). Налаштування → Google Таблиці → Connect Google."
+        return "Google OAuth: не вдалося оновити авторизацію. Підключіть Google повторно."
+    status=getattr(getattr(exc,"resp",None),"status",None)
+    if status:
+        return f"Google API HTTP {status}. Перевірте доступ до таблиці, дозволи та ліміти."
+    if isinstance(exc,(ValueError,RuntimeError)):
+        return str(exc)
+    return "Операція не виконана: "+type(exc).__name__+". Перевірте підключення."

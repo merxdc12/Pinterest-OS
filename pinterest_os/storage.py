@@ -124,12 +124,17 @@ class Storage:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
+        self.closed = False
         self.conn.execute("PRAGMA foreign_keys=ON")
-        from .content_migrations import backup_before_migration, migrate
+        from .content_migrations import backup_before_migration, migrate, needs_slot_upgrade, upgrade_slot_limit
         try:
             self.migration_backup = backup_before_migration(self.conn, self.path)
             from .content_plan import backup_before_migration as backup_plan
             self.content_plan_backup = (self.migration_backup or backup_plan(self.conn,self.path))
+            from .pin_identity import backup_before_migration as backup_identity
+            self.pin_identity_backup = self.content_plan_backup or backup_identity(self.conn,self.path)
+            slot_upgrade=needs_slot_upgrade(self.conn)
+            if slot_upgrade:self.conn.execute("PRAGMA foreign_keys=OFF")
             self.conn.execute("BEGIN IMMEDIATE")
             for statement in SCHEMA.split(";"):
                 if statement.strip():
@@ -166,13 +171,19 @@ class Storage:
                 if column not in time_columns:
                     self.conn.execute(f"ALTER TABLE time_entries ADD COLUMN {column} {declaration}")
             migrate(self.conn)
+            if slot_upgrade:upgrade_slot_limit(self.conn)
             from .tracking_registry import SCHEMA as tracking_schema
             self.conn.execute(tracking_schema)
             from .content_plan import migrate as migrate_plan
             migrate_plan(self.conn)
             from .pinterest_import import migrate as migrate_pinterest_import
             migrate_pinterest_import(self.conn)
+            from .pinterest_api_analytics import migrate as migrate_api_analytics
+            migrate_api_analytics(self.conn)
+            from .pin_identity import migrate as migrate_identity
+            migrate_identity(self.conn)
             self.conn.commit()
+            if slot_upgrade:self.conn.execute("PRAGMA foreign_keys=ON")
         except Exception:
             self.conn.rollback()
             self.conn.close()
@@ -308,6 +319,33 @@ class Storage:
             destination_url=original["destination_url"],
             product_id=original["product_id"], board_id=original["board_id"],
             status="DRAFT")
+
+    def create_pin_version(self, pin_id: int) -> int:
+        """New independent draft from a published pin; never copy export/remote identity."""
+        original = self.get("pins", pin_id)
+        if not original or original["status"] != "PUBLISHED":
+            raise ValueError("Виберіть опублікований пін.")
+        design = self.get_pin_design(pin_id)
+        import json
+        project = None
+        if design:
+            data=json.loads(design["project_json"])
+            if isinstance(data,dict) and data.get("version")==1:
+                project=design["project_json"]
+        suffix=" (new version)"
+        title=original["title"][:100-len(suffix)].rstrip()+suffix
+        now=utc_now()
+        with self.conn:
+            cursor=self.conn.execute(
+                """INSERT INTO pins(title,description,tags,destination_url,product_id,board_id,status,created_at)
+                   VALUES(?,?,?,?,?,?,'DRAFT',?)""",
+                (title,original["description"],original["tags"],original["destination_url"],
+                 original["product_id"],original["board_id"],now))
+            new_id=int(cursor.lastrowid)
+            if project:
+                self.conn.execute("INSERT INTO pin_designs(pin_id,project_json,png_path,updated_at) VALUES(?,?,'',?)",
+                                  (new_id,project,now))
+        return new_id
 
     def delete_pin(self, pin_id: int) -> bool:
         """Delete one pin and its linked design/calendar rows via foreign keys."""
@@ -591,3 +629,4 @@ class Storage:
 
     def close(self) -> None:
         self.conn.close()
+        self.closed = True

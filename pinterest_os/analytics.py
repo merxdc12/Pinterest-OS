@@ -49,7 +49,20 @@ class AnalyticsPage(QWidget):
             tabs.addTab(scroll, name)
             return column
 
+        dashboard = make_tab("ГРАФІКИ")
+        from .analytics_dashboard import Dashboard
+        self.dashboard = Dashboard(storage)
+        dashboard.addWidget(self.dashboard)
         overview = make_tab("Overview")
+        api_metrics = make_tab("Pinterest API")
+        from .pinterest_api_analytics_page import AnalyticsAPIPanel
+        self.api_panel = AnalyticsAPIPanel(storage)
+        api_metrics.addWidget(self.api_panel)
+        self.api_panel.data_updated.connect(lambda: self.dashboard.set_storage(self.storage))
+        self.api_panel.busy_changed.connect(self.dashboard.sync_busy_changed)
+        self.api_panel.status.changed.connect(self.dashboard.sync_status_changed)
+        self.dashboard.sync_status_changed(self.api_panel.status.text())
+        self.dashboard.sync_button.clicked.connect(self.sync_dashboard)
         metrics = make_tab("Pinterest Metrics")
         boards = make_tab("Boards")
         business = make_tab("Business")
@@ -157,6 +170,26 @@ class AnalyticsPage(QWidget):
             column.addStretch(1)
         self.refresh()
 
+    def set_pinterest_identity(self,account,app_id):
+        panel=self.api_panel
+        if not panel.sync.isEnabled():
+            return
+        panel.account.setText(account)
+        panel.app_id.setText(app_id)
+        self.dashboard.reload_accounts()
+        index=self.dashboard.account.findData(account)
+        if index<0:
+            self.dashboard.account.addItem(account,account)
+            index=self.dashboard.account.findData(account)
+        self.dashboard.account.setCurrentIndex(index)
+
+    def sync_dashboard(self):
+        view=self.dashboard
+        end=view.end.date()
+        start=end.addDays(1-view.period.currentData())
+        self.api_panel.sync_from_dashboard(view.account.currentData(),
+                                           start.toString("yyyy-MM-dd"),end.toString("yyyy-MM-dd"))
+
     def import_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import metrics", "", "CSV (*.csv)")
         if not path:
@@ -201,6 +234,8 @@ class AnalyticsPage(QWidget):
         self.business_table.resizeColumnsToContents()
 
     def refresh(self):
+        self.api_panel.set_storage(self.storage)
+        self.dashboard.set_storage(self.storage)
         values = operational_summary(self.storage)
         labels = [
             ("pins", "Pins in library"), ("boards", "Boards in library"),
